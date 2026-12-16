@@ -98,6 +98,11 @@ struct cmsis_dap_backend {
 
 extern const struct cmsis_dap_backend cmsis_dap_hid_backend;
 extern const struct cmsis_dap_backend cmsis_dap_usb_backend;
+#if IS_MINGW && BUILD_CMSIS_DAP_USB
+extern const struct cmsis_dap_backend cmsis_dap_winusb_backend;
+int cmsis_dap_usb_get_interface(void);
+bool cmsis_dap_winusb_match(const uint16_t vids[], const uint16_t pids[]);
+#endif
 extern const struct cmsis_dap_backend cmsis_dap_tcp_backend;
 extern const struct command_registration cmsis_dap_usb_subcommand_handlers[];
 extern const struct command_registration cmsis_dap_tcp_subcommand_handlers[];

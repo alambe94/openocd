@@ -2720,12 +2720,19 @@ By default the driver matches 0x42bf/0xb210 (Bouffalo) and
 ARM CMSIS-DAP compliant based adapter v1 (USB HID based)
 or v2 (USB bulk or TCP/IP).
 
-@deffn {Config Command} {cmsis-dap backend} [@option{auto}|@option{usb_bulk}|@option{hid}|@option{tcp}]
+@deffn {Config Command} {cmsis-dap backend} [@option{auto}|@option{usb_bulk}|@option{hid}|@option{tcp}|@option{winusb}]
 Specifies how to communicate with the adapter:
 
 @itemize @minus
 @item @option{hid} Use USB HID generic reports - CMSIS-DAP v1
 @item @option{usb_bulk} Use USB bulk - CMSIS-DAP v2
+@item @option{winusb} Open one xESK CMSIS-DAP v2 interface directly on
+Windows (MinGW builds with USB bulk support). Set
+@code{adapter usb vid_pid 0x1209 0x0003} and @code{cmsis-dap usb interface 5} for DAP1 or @code{6}
+for DAP2. With this exact VID/PID and interface selection, @option{auto}
+and @option{usb_bulk} also use WinUSB. Select a board with @code{adapter serial}
+when several match. USB location filtering is unsupported on this path.
+Run separate processes with distinct GDB, Tcl and telnet ports for two lanes.
 @item @option{tcp} Use TCP/IP instead of USB
 @item @option{auto} First try USB bulk CMSIS-DAP v2, if not found try USB HID
 CMSIS-DAP v1, if not found try TCP (if @command{cmsis-dap tcp host} is

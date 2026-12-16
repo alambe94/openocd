@@ -197,6 +197,10 @@ DRIVERFILES += %D%/cmsis_dap_usb_hid.c
 endif
 if CMSIS_DAP_USB
 DRIVERFILES += %D%/cmsis_dap_usb_bulk.c
+if IS_MINGW
+DRIVERFILES += %D%/cmsis_dap_winusb.c
+%C%_libocdjtagdrivers_la_LIBADD += -lwinusb -lcfgmgr32
+endif
 endif
 if CMSIS_DAP_TCP
 DRIVERFILES += %D%/cmsis_dap_tcp.c

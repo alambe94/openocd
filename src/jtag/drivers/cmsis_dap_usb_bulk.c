@@ -59,6 +59,13 @@ struct cmsis_dap_backend_data {
 
 static int cmsis_dap_usb_interface = -1;
 
+#if IS_MINGW
+int cmsis_dap_usb_get_interface(void)
+{
+	return cmsis_dap_usb_interface;
+}
+#endif
+
 static void cmsis_dap_usb_copy_string(char *dst, size_t size, const char *src)
 {
 	if (size == 0)
