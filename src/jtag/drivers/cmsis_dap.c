@@ -63,6 +63,9 @@ static const struct cmsis_dap_backend *const cmsis_dap_backends[] = {
 	&cmsis_dap_usb_backend,
 	&cmsis_dap_hid_backend,
 	&cmsis_dap_tcp_backend,
+#if IS_MINGW && BUILD_CMSIS_DAP_USB
+	&cmsis_dap_winusb_backend,
+#endif
 };
 
 /* USB Config */
@@ -278,9 +281,17 @@ static int cmsis_dap_open(void)
 	}
 
 	int retval = ERROR_FAIL;
-	if (cmsis_dap_backend >= 0) {
-		/* Use forced backend */
+	if (cmsis_dap_backend >= 0)
 		backend = cmsis_dap_backends[cmsis_dap_backend];
+#if IS_MINGW && BUILD_CMSIS_DAP_USB
+	/* Resolve an explicit xESK lane before any libusb_open(). Never retry
+	 * against the entire composite device when the lane is busy. */
+	if ((!backend || backend == &cmsis_dap_usb_backend) &&
+			cmsis_dap_winusb_match(adapter_usb_get_vids(), adapter_usb_get_pids()))
+		backend = &cmsis_dap_winusb_backend;
+#endif
+	if (backend) {
+		/* Use forced backend */
 		if (backend->open)
 			retval = backend->open(dap, adapter_usb_get_vids(),
 				adapter_usb_get_pids(), adapter_get_required_serial());
@@ -291,6 +302,10 @@ static int cmsis_dap_open(void)
 		/* Try all backends */
 		for (unsigned int i = 0; i < ARRAY_SIZE(cmsis_dap_backends); i++) {
 			backend = cmsis_dap_backends[i];
+#if IS_MINGW && BUILD_CMSIS_DAP_USB
+			if (backend == &cmsis_dap_winusb_backend)
+				continue;
+#endif
 			if (!backend->open)
 				continue;
 
@@ -2440,7 +2455,11 @@ static const struct command_registration cmsis_dap_subcommand_handlers[] = {
 		.handler = &cmsis_dap_handle_backend_command,
 		.mode = COMMAND_CONFIG,
 		.help = "set the communication backend to use (USB bulk or HID, or TCP).",
+#if IS_MINGW && BUILD_CMSIS_DAP_USB
+		.usage = "(auto | usb_bulk | hid | tcp | winusb)",
+#else
 		.usage = "(auto | usb_bulk | hid | tcp)",
+#endif
 	},
 	{
 		.name = "quirk",
