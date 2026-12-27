@@ -3591,8 +3591,8 @@ On the tested LinkE (firmware bytes @code{02 15}, variant @code{12}),
 Both harts must be halted. Reads of at least 512 bytes with 64-byte
 aligned offsets and lengths use this path. Before the first transfer,
 the driver checks the data pipe for stale packets. It checks the first
-and last 64 bytes against debug memory. Other reads and internal
-flash verification use debug memory transfers. Transport errors stop
+and last 64 bytes against debug memory. Other reads and programmed
+data verification use debug memory transfers. Transport errors stop
 the request. Reconnect explicitly before retrying. CH582M stays on
 explicit debug transfers to preserve its flash-control configuration.
 
@@ -3607,8 +3607,10 @@ connected. Use separate ports and serials as above.
 @item
 Dual-bank CH32H417 supports sectors 1 through 119, each 8 KiB. Halt both
 harts. Reserve @code{0x20100000} through @code{0x201008ff} on hart zero
-for programming. For halfword-aligned transfers of at least 128 bytes,
-OpenOCD saves the working SRAM, runs a temporary programming loop with
+for erase and programming. The 8 KiB blank check runs in a temporary
+read-only scanner on hart zero with the flash controller locked.
+For halfword-aligned transfers of at least 128 bytes, OpenOCD saves
+the working SRAM, runs a temporary programming loop with
 up to 2 KiB per chunk, relocks the controller and restores and checks
 the saved bytes. If restoration fails, keep both harts halted. Regenerate
 the program with @file{contrib/loaders/flash/ch32h417/generate.py}.
@@ -3616,9 +3618,10 @@ Shorter writes use the direct halfword path. The 4 KiB layout remains
 read-only.
 @item
 CH582M supports sectors 1 through 111, each 4 KiB. Halt the hart and
-reserve SRAM @code{0x20005000} through @code{0x200055ff}. OpenOCD saves
-this area and loads a temporary worker once per request. It restores
-and verifies the saved SRAM on exit. Keep the target halted if
+reserve SRAM @code{0x20005000} through @code{0x200054bf}. OpenOCD saves
+960 bytes plus up to one 256-byte payload for programming, then loads
+only the requested CRC, erase or program routine. It restores and
+verifies the saved SRAM on exit. Keep the target halted if
 restoration fails.
 
 Supply one four-byte-aligned offset and a nonzero multiple of four bytes
@@ -3633,8 +3636,11 @@ toolchain. Use @option{--check} to compare against the included bytes.
 @end itemize
 
 One successful @command{flash erase_sector} and blank check allow one
-@command{flash write_bank} attempt in that sector. The driver checks
-the erased pattern and verifies programmed bytes by readback. Use a
+@command{flash write_bank} attempt in that sector. After erasing, the
+target checks every word against the chip-specific erased pattern and
+OpenOCD checks the first and last 64 bytes independently over the debug
+link. The target repeats the full blank check before programming.
+OpenOCD verifies all programmed bytes by readback. Use a
 fresh erase for each new write. Sector zero, bulk erases, data flash
 writes and option writes are excluded. This profile is unsuitable for
 full application downloads.

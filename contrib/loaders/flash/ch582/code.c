@@ -89,6 +89,10 @@ struct reply {
 struct reply worker(uint32_t op, uint32_t offset, uint32_t len, const uint32_t *buf)
 {
 	struct reply result = {1, 0};
+	/* Limit each image to its requested operation and the read-only
+	 * checks used in that operation. Keep CRC code out of flash writes. */
+	if (WORKER_OP == 0 ? op > 1 : (op != WORKER_OP && op != 4))
+		return result;
 	uint8_t saved = ROM;
 	if (R8(0x40001041) != 0x82 || (saved & 0xf0))
 		return result;
@@ -104,7 +108,7 @@ struct reply worker(uint32_t op, uint32_t offset, uint32_t len, const uint32_t *
 	if ((op == 2 || op == 4) && ((offset & 4095) || len != 4096))
 		return result;
 	/* Check every word in the selected sector before any write enables.
-	 * The host still checks the erase and each programmed page via DMI. */
+	 * The host checks both edges and each programmed page via DMI. */
 	if (op == 4) {
 		for (uintptr_t i = offset; i < offset + len; i += 4) {
 			if (*(volatile uint32_t *)i != 0xf3f9bda9u)
@@ -113,7 +117,7 @@ struct reply worker(uint32_t op, uint32_t offset, uint32_t len, const uint32_t *
 		return (struct reply){0, 0};
 	}
 	if (op == 3 && (!len || (len | offset) & 3 || len > 256 - (offset & 255)
-			|| (uintptr_t)buf != 0x20005400))
+			|| (uintptr_t)buf != 0x200053c0))
 		return result;
 
 	/* CH583DS1, R8_GLOB_ROM_CFG: clearing RB_ROM_DATA_WE protects

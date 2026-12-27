@@ -30,6 +30,8 @@ static uint32_t selected_id = 0x4170052d;
 static uint8_t ram[1536], hram[2304];
 static unsigned int page_calls, fail_page, drop_after, corrupt_stage;
 static int bulk_result;
+static unsigned int scan_count, dmi_bytes, saved_size;
+static bool corrupt_middle, stale_scan, damage_scan_restore, damage_scan_load, damage_edge;
 static int bulk_read(uint32_t addr, uint8_t *data, uint32_t count);
 #define wchlink_read_code bulk_read
 static bool damage_loader, damage_restore, reject_worker;
@@ -88,6 +90,8 @@ static int write_register(struct target *t, target_addr_t addr, uint32_t value)
 				h_u16_to_le(flash + i, 0xe339);
 			if (corrupt)
 				flash[8191] ^= 1;
+			if (corrupt_middle)
+				flash[4096] ^= 1;
 			mock_status = timeout ? 1 : drop_eop ? 0 : H417_EOP;
 		} else if (value != LOCKED) {
 			assert(control == H417_FLOCK);
@@ -118,6 +122,7 @@ static int program(struct target *t, target_addr_t addr, uint16_t value)
 
 static int physical_read(struct flash_bank *bank, uint8_t *data, uint32_t off, uint32_t n)
 {
+	dmi_bytes += n;
 	if (!bank->base) {
 		assert(off >= CH582_CODE_SIZE - 4096 && off < CH582_CODE_SIZE && n <= CH582_CODE_SIZE - off);
 		memcpy(data, flash + (off - (CH582_CODE_SIZE - 4096)), n);
@@ -125,6 +130,8 @@ static int physical_read(struct flash_bank *bank, uint8_t *data, uint32_t off, u
 	}
 	assert(bank->base == H417_CODE_BASE && off >= LAST && n <= bank->size - off);
 	memcpy(data, flash + (off - LAST), n);
+	if (damage_edge)
+		data[0] ^= 1;
 	return ERROR_OK;
 }
 
@@ -153,6 +160,8 @@ static int read_ram(struct target *t, target_addr_t addr, uint32_t n, uint8_t *d
 	}
 	assert(t == &cpu && addr >= CH582_RAM && addr < CH582_RAM + sizeof(ram));
 	assert(n <= sizeof(ram) - (addr - CH582_RAM));
+	if (addr == CH582_RAM && n > 704)
+		saved_size = n;
 	memcpy(dest, ram + (addr - CH582_RAM), n);
 	return ERROR_OK;
 }
@@ -163,7 +172,11 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 	if (addr == H417_RAM || addr == H417_RAM + H417_BUFFER) {
 		assert(n <= sizeof(hram) - (addr - H417_RAM));
 		memcpy(hram + (addr - H417_RAM), src, n);
-		if ((n == sizeof(hram) && damage_restore) || (n < H417_BUFFER && damage_loader))
+		if (n < 128 && (scan_count ? damage_scan_restore : damage_scan_load)) {
+			hram[0] ^= 1;
+			damage_scan_load = false;
+		}
+		if ((n == sizeof(hram) && damage_restore) || (n >= 128 && n < H417_BUFFER && damage_loader))
 			hram[0] ^= 1;
 		return ERROR_OK;
 	}
@@ -172,7 +185,7 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 	memcpy(ram + (addr - CH582_RAM), src, n);
 	if (addr == CH582_RAM + CH582_BUFFER && corrupt_stage == page_calls + 1)
 		ram[CH582_BUFFER] ^= 1;
-	if ((n == sizeof(ram) && damage_restore) || (n != sizeof(ram) && damage_loader))
+	if ((n > 704 && damage_restore) || (n <= 704 && damage_loader))
 		ram[0] ^= 1;
 	return ERROR_OK;
 }
@@ -182,12 +195,26 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 {
 	if (entry == H417_RAM) {
 		assert(t == &cpu && t->state == TARGET_HALTED && second.state == TARGET_HALTED);
-		assert(n == 4 && exit_point == entry + 4 && serial_matches && control == (H417_FLOCK | H417_PG));
+		assert(n == 4 && exit_point == entry + 4 && serial_matches);
 		uint32_t addr = buf_get_u32(params[0].value, 0, 32);
 		uint32_t size = buf_get_u32(params[1].value, 0, 32);
 		assert(buf_get_u32(params[2].value, 0, 32) == H417_RAM + H417_BUFFER);
 		assert(buf_get_u32(params[3].value, 0, 32) == H417_CODE_BASE + LAST);
-		assert(addr >= H417_CODE_BASE + LAST && size && size <= H417_CHUNK);
+		if (!size) {
+			assert(addr == H417_CODE_BASE + LAST && control == LOCKED);
+			scan_count++;
+			if (stale_scan)
+				return ERROR_OK;
+			uint32_t result = 0xe339e339;
+			for (size_t j = 0; j < sizeof(flash); j += 4) {
+				if (le_to_h_u32(flash + j) != 0xe339e339)
+					result = 3;
+			}
+			buf_set_u32(params[0].value, 0, 32, result);
+			return ERROR_OK;
+		}
+		assert(control == (H417_FLOCK | H417_PG));
+		assert(addr >= H417_CODE_BASE + LAST && size <= H417_CHUNK);
 		assert(addr + size <= H417_CODE_BASE + LAST + sizeof(flash));
 		if (!reject_worker) {
 			memcpy(flash + (addr - H417_CODE_BASE - LAST), hram + H417_BUFFER, size);
@@ -200,7 +227,7 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 	assert(t == &cpu && t->state == TARGET_HALTED && n == 5);
 	assert(entry == CH582_RAM && exit_point == entry + 4 && serial_matches);
 	assert(buf_get_u32(params[3].value, 0, 32) == CH582_RAM + CH582_BUFFER);
-	assert(buf_get_u32(params[4].value, 0, 32) == CH582_RAM + sizeof(ram));
+	assert(buf_get_u32(params[4].value, 0, 32) == CH582_RAM + CH582_BUFFER);
 	unsigned int op = buf_get_u32(params[0].value, 0, 32);
 	unsigned int offset = buf_get_u32(params[1].value, 0, 32);
 	unsigned int length = buf_get_u32(params[2].value, 0, 32);
@@ -214,6 +241,7 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 	assert(offset >= CH582_LAST && offset < CH582_CODE_SIZE);
 	assert(length <= CH582_CODE_SIZE - offset);
 	if (op == CH582_BLANK) {
+		scan_count++;
 		assert(offset == CH582_LAST && length == 4096);
 		for (size_t i = 0; i < length; i += 4) {
 			if (le_to_h_u32(flash + i) != 0xf3f9bda9)
@@ -226,6 +254,8 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 		assert(offset == CH582_LAST && length == 4096);
 		for (size_t i = 0; i < length; i += 4)
 			h_u32_to_le(flash + i, 0xf3f9bda9);
+		if (corrupt_middle)
+			flash[2048] ^= 1;
 	} else {
 		assert(op == CH582_WRITE && !((offset | length) & 3));
 		assert(length > 0 && length <= 256 - offset % 256);
@@ -283,11 +313,17 @@ static void check_ch582(void)
 	assert(wch_erase(&b, 111, 111) == ERROR_FLASH_SECTOR_NOT_ERASED);
 	corrupt = false;
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	corrupt_middle = true;
+	assert(wch_erase(&b, 111, 111) == ERROR_FLASH_SECTOR_NOT_ERASED && !priv.erased);
+	corrupt_middle = false;
+	dmi_bytes = scan_count = 0;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	assert(scan_count == 1 && dmi_bytes == 128 && saved_size == 960);
 	assert(wch_write(&b, data, CH582_LAST + 2, 4) == ERROR_FLASH_DST_BREAKS_ALIGNMENT);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	page_calls = 0;
 	assert(wch_write(&b, data, CH582_LAST + 252, 8) == ERROR_OK && page_calls == 2);
-	assert(!memcmp(flash + 252, data, 8));
+	assert(!memcmp(flash + 252, data, 8) && saved_size == 968);
 	assert(!memcmp(original, ram, sizeof(ram)));
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	flash[4095] ^= 1;
@@ -386,6 +422,25 @@ int main(void)
 	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_OPERATION_FAILED && control == LOCKED);
 	drop_eop = false;
 	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	corrupt_middle = true;
+	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_SECTOR_NOT_ERASED && !priv.erased);
+	corrupt_middle = false;
+	stale_scan = true;
+	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_OPERATION_FAILED && !priv.erased);
+	stale_scan = false;
+	damage_edge = true;
+	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_SECTOR_NOT_ERASED && !priv.erased);
+	damage_edge = false;
+	scan_count = 0;
+	damage_scan_load = true;
+	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_OPERATION_FAILED && !priv.erased && !scan_count);
+	damage_scan_load = false;
+	damage_scan_restore = true;
+	assert(wch_erase(&b, 119, 119) == ERROR_FLASH_OPERATION_FAILED && !priv.erased);
+	damage_scan_restore = false;
+	dmi_bytes = scan_count = 0;
+	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	assert(scan_count == 1 && dmi_bytes == 128);
 	assert(wch_write(&b, data, b.size - 2, 4) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 119, 119) == ERROR_OK);
 	assert(wch_write(&b, data, LAST + 1, 4) == ERROR_FLASH_DST_BREAKS_ALIGNMENT);
@@ -425,6 +480,9 @@ int main(void)
 	assert(wch_read(&b, sample, LAST, sizeof(sample)) == ERROR_FAIL);
 	bulk_result = ERROR_NOT_IMPLEMENTED;
 	assert(wch_read(&b, sample, LAST, sizeof(sample)) == ERROR_OK && !memcmp(flash, sample, sizeof(sample)));
+	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	flash[4444] ^= 1;
+	assert(wch_write(&b, pattern, LAST, 2048) == ERROR_FLASH_SECTOR_NOT_ERASED && control == LOCKED);
 	assert(wch_erase(&b, 119, 119) == ERROR_OK);
 	damage_loader = true;
 	assert(wch_write(&b, pattern, LAST, 2048) == ERROR_FLASH_OPERATION_FAILED && control == LOCKED);
