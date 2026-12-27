@@ -11,6 +11,7 @@ endif
 
 if IS_WIN32
 TESTS += test-wchlink.cfg test-wchlink-ch582.cfg
+TESTS += test-wch-flash.cfg test-wch-flash-ch582.cfg
 endif
 
 if XDS110

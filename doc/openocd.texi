@@ -3552,7 +3552,7 @@ Experimental Windows WCH-LinkRV support using the installed WCH driver.
 Select the parent USB serial explicitly with @command{adapter serial}.
 This driver translates a single virtual JTAG DTM into LinkRV SDI requests
 for the standard RISC-V target. Physical JTAG, external reset, adapter
-speed selection and flash programming are unsupported. Attaching can
+speed selection and programming through the debug profile are unsupported. Attaching can
 halt the target. Resume each hart before ending a session.
 
 @example
@@ -3576,6 +3576,145 @@ resets, check the boot entries before diagnosing a transport failure.
 The driver bounds hart discovery by the selected chip because unused
 hart selectors can alias a real hart. Enumeration and all transfers use
 the selected device interface. Reconnect explicitly after removal.
+
+The tested CH582M has four shared-control execute comparators. Use
+hardware breakpoints for code in flash. Data watchpoints have not
+been qualified. If another tool has armed a comparator, clear it in
+that tool before connecting. On dual-bank CH32H417 the V3F boot code
+starts V5F. Let that handoff complete before attaching GDB to hart one.
+To serve only the V5F, disable the global port before loading the
+configuration and override the selected target before initialization.
+
+@example
+openocd -c "adapter serial SERIAL" -c "set WCH_TARGET ch32h417" \
+  -c "gdb port disabled" -c "tcl port disabled" -c "telnet port disabled" \
+  -f target/wch-linkrv.cfg -c "ch32h417.cpu.1 configure -gdb-port 3353"
+@end example
+
+@strong{Experimental CodeFlash profile.} For inspection, load
+@file{target/wch-linkrv-flash.cfg} instead of the debug profile. Select
+@code{WCH_TARGET} and the serial in the same way, halt both harts on
+CH32H417 or the only hart on CH582M, and issue @command{flash probe 0}
+and @command{flash info 0}. The default bank is read-only. CH582M exposes
+only 448 KiB starting at zero, excluding data flash. CH32H417 exposes
+the physical bank at @code{0x08000000} on hart zero. Its controller
+configuration determines whether pages are 4 or 8 KiB.
+
+On the tested LinkE (firmware bytes @code{02 15}, variant @code{12}),
+@command{flash read_bank} can use bulk IN for the dual-bank CH32H417.
+Both harts must be halted. Reads of at least 512 bytes with 64-byte
+aligned offsets and lengths use this path. Before the first transfer,
+the driver checks the data pipe for stale packets. It checks the first
+and last 64 bytes against debug memory. Other reads and programmed
+data verification use debug memory transfers. Transport errors stop
+the request. Reconnect explicitly before retrying. CH582M stays on
+explicit debug transfers to preserve its flash-control configuration.
+
+For a single-sector bench test, set @code{WCH_FLASH_SECTOR} before
+loading the flash profile. Supply one decimal, non-boot sector number
+per process. Use the separate application mode below only when boot
+sector replacement is intended.
+Keep a backup and verify its contents before erasing anything. Each
+process holds its own exclusive interface handle and checks the bound
+USB serial and path before programming. A second LinkRV may remain
+connected. Use separate ports and serials as above.
+
+@itemize
+@item
+Dual-bank CH32H417 has sectors 0 through 119, each 8 KiB. Halt both
+harts. Reserve @code{0x20100000} through @code{0x201008ff} on hart zero
+for erase and programming. The 8 KiB blank check runs in a temporary
+read-only scanner on hart zero with the flash controller locked.
+For halfword-aligned transfers of at least 128 bytes, OpenOCD saves
+the working SRAM, runs a temporary programming loop with
+up to 2 KiB per chunk, relocks the controller and restores and checks
+the saved bytes. If restoration fails, keep both harts halted. Regenerate
+the program with @file{contrib/loaders/flash/ch32h417/generate.py}.
+Shorter writes use the direct halfword path. The 4 KiB layout remains
+read-only.
+@item
+CH582M has sectors 0 through 111, each 4 KiB. Halt the hart and
+reserve SRAM @code{0x20005000} through @code{0x200054bf}. OpenOCD saves
+960 bytes plus up to one 256-byte payload for programming, then loads
+only the requested CRC, erase or program routine. It restores and
+verifies the saved SRAM on exit. Keep the target halted if
+restoration fails.
+
+Supply a four-byte-aligned offset and a nonzero multiple of four bytes
+within the selected range. The worker checks all 4 KiB of each sector
+for the erased pattern before enabling writes. OpenOCD splits the payload at 256-byte
+page boundaries and reads each page fragment back through debug memory
+before staging the next fragment. A failed command can leave a partial
+image. Check the target state and restore from the backup after a new
+sector erase. Regenerate the worker using
+@file{contrib/loaders/flash/ch582/generate.py} with a bare-metal RISC-V
+toolchain. Use @option{--check} to compare against the included bytes.
+@end itemize
+
+Each synchronous erase or program command saves its full SRAM work
+area once. All sectors in that command share the backup. The driver
+restores the area and verifies it on success or failure while the
+target is still halted and accessible. Losing the probe can prevent
+restoration. Stop and recover before resuming the application.
+
+One successful @command{flash erase_sector} and blank check allow one
+write attempt inside the erased range. Each new erase replaces that
+permission. An interrupted write requires a fresh erase. After erasing, the
+target checks every word against the chip-specific erased pattern and
+OpenOCD checks the first and last 64 bytes independently over the debug
+link. The target repeats the full blank check before programming.
+OpenOCD verifies all programmed bytes by readback. Data flash,
+option bytes and controller mass erase commands are excluded.
+
+@strong{Application mode can overwrite the boot sector.} The following
+setting enables writes to the complete physical CodeFlash bank. It is
+mutually exclusive with @code{WCH_FLASH_SECTOR}. Select the exact probe
+serial, save a verified backup and ensure stable power before use.
+
+@example
+set WCH_FLASH_APPLICATION ERASE_AND_PROGRAM
+source [find target/wch-linkrv-flash.cfg]
+@end example
+
+After initialization halt all harts, select hart zero and check
+@command{flash info 0}. Check the physical address and size of each
+ELF load segment before writing. The CH32H417 physical base is
+@code{0x08000000}. The CH582M base is zero. The driver accepts
+halfword-aligned CH32H417 writes or word-aligned CH582M writes.
+For a single contiguous, aligned load segment, erase the intended
+range using @command{flash erase_sector 0 @var{first} @var{last}}, then
+use @command{flash write_image @var{filename} 0 elf}. For a binary,
+use @command{flash write_bank 0 @var{filename} @var{offset}} with an
+offset relative to the start of the bank.
+
+Each range is processed from the highest sector down. The boot sector
+comes last within a range. Operations are not atomic. A failed operation
+can leave earlier sectors changed. Keep the target halted, check the
+controller and SRAM state, then recover using the verified backup.
+Compare the complete bank with the intended image before resuming.
+Separate write requests each require their own erase. Merge segments
+sharing a sector before programming.
+
+When a CH32H417 ELF contains flash load addresses relative to zero,
+pass @code{0x08000000} as the relocation offset to @command{flash write_image}.
+Do not relocate an ELF with physical flash addresses. For a two-image
+application with disjoint sectors, program and verify V5F first and
+the V3F boot image last. Check all file-backed segments and both
+sector ranges independently.
+
+@deffn {Command} {wchlink reset_on_exit}
+Request a LinkRV soft reset after register cleanup at session exit.
+Use immediately before @command{shutdown}. Check the log for
+@code{LinkRV reset acknowledged}. The tested probes left the harts
+at PC zero. Reconnect, select hart zero and issue @command{resume}
+to start the verified boot code. Use a fresh debugger session once
+the application has started. This command does not assert SRST.
+@end deffn
+
+@deffn {Command} {wch_ch582_crc} bank_id code|data
+With an explicit CH582M test sector and the hart halted, compute CRC32
+over the 448 KiB code or 32 KiB data area using the temporary SRAM worker.
+@end deffn
 
 @deffn {Config Command} {wchlink probe}
 Read the selected probe version without target attachment. For example,
@@ -12486,7 +12625,9 @@ Available methods are:
 @item @code{progbuf_single} - Use one program-buffer transfer per element
 on RISC-V Debug 0.13 targets with unreliable batching. Specify this method
 alone. The WCH-LinkRV CH582M profile selects it for both reads and writes.
-Large transfers can be slower.
+On RV32, contiguous byte, halfword and word transfers share the program
+setup and check each explicit command. They do not use auto-execution.
+FIFO reads and other access sizes retain individual transfers.
 @item @code{sysbus} - Access memory via RISC-V Debug System Bus interface.
 @item @code{abstract} - Access memory via RISC-V Debug abstract commands.
 @end itemize

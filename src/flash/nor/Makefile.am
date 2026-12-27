@@ -94,6 +94,10 @@ NOR_DRIVERS = \
 	%D%/xmc4xxx.c \
 	%D%/hpm_xpi.c
 
+if IS_WIN32
+NOR_DRIVERS += %D%/wch_rv.c
+endif
+
 NORHEADERS = \
 	%D%/artery.h \
 	%D%/core.h \
