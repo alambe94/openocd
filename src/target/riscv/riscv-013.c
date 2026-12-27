@@ -4685,9 +4685,16 @@ read_memory_progbuf_inner_one(struct target *target, const struct riscv_mem_acce
 	return read_word_from_s1(target, args, 0);
 }
 
-/**
- * Read the requested memory, silently handling memory access errors.
- */
+static struct mem_access_result
+progbuf_explicit(struct target *target, const struct riscv_mem_access_args args);
+
+static bool explicit_words(struct target *target, const struct riscv_mem_access_args args)
+{
+	RISCV_INFO(r);
+	return r->progbuf_single && riscv_xlen(target) == 32 && args.count > 1 &&
+			args.size <= 4 && args.increment == args.size;
+}
+
 static struct mem_access_result
 read_memory_progbuf(struct target *target, const struct riscv_mem_access_args args)
 {
@@ -4698,6 +4705,9 @@ read_memory_progbuf(struct target *target, const struct riscv_mem_access_args ar
 
 	if (execute_autofence(target) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_SKIPPED_FENCE_EXEC_FAILED);
+
+	if (explicit_words(target, args))
+		return progbuf_explicit(target, args);
 
 	return (args.count == 1) ?
 			read_memory_progbuf_inner_one(target, args) :
@@ -4884,7 +4894,7 @@ riscv013_access_memory(struct target *target, const struct riscv_mem_access_args
 		enum riscv_mem_access_method method = r->mem_access_methods[i];
 		switch (method) {
 		case RISCV_MEM_ACCESS_PROGBUF:
-			if (r->progbuf_single && args.count > 1)
+			if (r->progbuf_single && args.count > 1 && !explicit_words(target, args))
 				skip_reason[method] = access_progbuf_single(target, args);
 			else
 				skip_reason[method] = access_memory_progbuf(target, args);
@@ -5322,6 +5332,45 @@ static int write_memory_progbuf_fill_progbuf(struct target *target, uint32_t siz
 	return riscv_program_write(&program);
 }
 
+/* Explicitly trigger every RV32 transfer on DMs with unreliable autoexec.
+ * Load the program once. Each command transfers S1 before executing the
+ * next load/store, and its abstract status is checked before proceeding. */
+static struct mem_access_result
+progbuf_explicit(struct target *target, const struct riscv_mem_access_args args)
+{
+	const bool read = riscv_mem_access_is_read(args);
+	const int setup = read ? read_memory_progbuf_inner_fill_progbuf(target, args.size, args.size) :
+		write_memory_progbuf_fill_progbuf(target, args.size);
+	if (setup != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_SKIPPED_PROGBUF_FILL_FAILED);
+	if (register_write_direct(target, GDB_REGNO_S0, args.address) != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_STARTUP_FAILED);
+
+	uint32_t flags = AC_ACCESS_REGISTER_TRANSFER | AC_ACCESS_REGISTER_POSTEXEC;
+	if (!read)
+		flags |= AC_ACCESS_REGISTER_WRITE;
+	const uint32_t cmd = riscv013_access_register_command(target, GDB_REGNO_S1, 32, flags);
+	uint32_t cmderr;
+	for (uint32_t i = 0; i < args.count; i++) {
+		if (!read) {
+			uint32_t word = buf_get_u32(args.write_buffer + i * args.size, 0, args.size * 8);
+			if (write_abstract_arg(target, 0, word, 32) != ERROR_OK)
+				return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_INNER_FAILED);
+		}
+		if (riscv013_execute_abstract_command(target, cmd, &cmderr) != ERROR_OK)
+			return mem_access_result(MEM_ACCESS_FAILED_EXECUTE_ABSTRACT_FAILED);
+		if (read && i) {
+			riscv_reg_t word;
+			if (read_abstract_arg(target, &word, 0, 32) != ERROR_OK)
+				return mem_access_result(MEM_ACCESS_FAILED_REG_READ_FAILED);
+			set_buffer_and_log_read(args, i - 1, word);
+		}
+		keep_alive();
+	}
+	/* The last load is in S1. Do not read beyond the requested range. */
+	return read ? read_word_from_s1(target, args, args.count - 1) : mem_access_result(MEM_ACCESS_OK);
+}
+
 static struct mem_access_result
 write_memory_progbuf_inner(struct target *target,
 		const struct riscv_mem_access_args args)
@@ -5363,7 +5412,8 @@ write_memory_progbuf(struct target *target, const struct riscv_mem_access_args a
 {
 	assert(riscv_mem_access_is_write(args));
 
-	struct mem_access_result result = write_memory_progbuf_inner(target, args);
+	struct mem_access_result result = explicit_words(target, args) ?
+		progbuf_explicit(target, args) : write_memory_progbuf_inner(target, args);
 
 	if (execute_autofence(target) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_FAILED_FENCE_EXEC_FAILED);

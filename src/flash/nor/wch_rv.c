@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * WCH-LinkRV application flash. CH32H417RM, FLASH controller and memory map.
- * CH32H417 uses normal halfword writes through the debug memory interface.
+ * CH32H417 uses normal halfword writes with a RAM loop for long transfers.
  * CH582M uses a temporary SRAM routine. No option writes or mass erase.
  */
 #ifdef HAVE_CONFIG_H
@@ -107,10 +107,41 @@ static int wch_probe(struct flash_bank *bank)
 	return ERROR_OK;
 }
 
+/* A missing or queued USB packet shifts the entire response. Check the
+ * first and last packets independently through the debug memory path. */
+static int check_bulk_edges(struct flash_bank *bank, const uint8_t *data, uint32_t offset, uint32_t count)
+{
+	uint8_t check[64];
+	for (unsigned int i = 0; i < 2; i++) {
+		uint32_t pos = i ? count - sizeof(check) : 0;
+		int ret = default_flash_read(bank, check, offset + pos, sizeof(check));
+		if (ret != ERROR_OK)
+			return ret;
+		if (memcmp(check, data + pos, sizeof(check))) {
+			LOG_ERROR("LinkRV bulk/DMI mismatch at 0x%08" PRIx32, offset + pos);
+			return ERROR_FAIL;
+		}
+	}
+	return ERROR_OK;
+}
+
 static int wch_read(struct flash_bank *bank, uint8_t *data, uint32_t offset, uint32_t count)
 {
 	if (offset > bank->size || count > bank->size - offset)
 		return ERROR_FLASH_DST_OUT_OF_BANK;
+	struct wch_bank *priv = bank->driver_priv;
+	if (priv->h417 && count >= 512 && !((offset | count) & 63) &&
+			bank->size == H417_PAGE_COUNT * 8192) {
+		struct target *peer = get_target("ch32h417.cpu.1");
+		struct target *t = bank->target;
+		if (peer && peer->tap == t->tap && peer->state == TARGET_HALTED && t->state == TARGET_HALTED) {
+			int ret = wchlink_read_code(H417_CODE_BASE + offset, data, count);
+			if (ret == ERROR_OK)
+				return check_bulk_edges(bank, data, offset, count);
+			if (ret != ERROR_NOT_IMPLEMENTED)
+				return ret;
+		}
+	}
 	return default_flash_read(bank, data, offset, count);
 }
 
@@ -340,7 +371,8 @@ static int wch_compare(struct flash_bank *bank, const uint8_t *expected, uint32_
 	uint8_t data[256];
 	for (uint32_t i = 0; i < count; i += sizeof(data)) {
 		uint32_t n = MIN(count - i, sizeof(data));
-		int ret = wch_read(bank, data, offset + i, n);
+		/* Keep erase and write verification independent of the bulk IN pipe. */
+		int ret = default_flash_read(bank, data, offset + i, n);
 		if (ret != ERROR_OK)
 			return ret;
 		if (expected) {
@@ -400,6 +432,78 @@ static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int l
 	return ret;
 }
 
+/* Stack-free code on hart 0, followed by a 2 KiB staging area. */
+#define H417_RAM 0x20100000
+#define H417_BUFFER 256
+#define H417_CHUNK 2048
+
+static int h417_run(struct target *t, uint32_t dest, uint32_t len, uint32_t page)
+{
+	struct reg_param params[4];
+	const char *const names[] = {"a0", "a1", "a2", "a3"};
+	const uint32_t values[] = {dest, len, H417_RAM + H417_BUFFER, page};
+	for (unsigned int i = 0; i < ARRAY_SIZE(params); i++) {
+		init_reg_param(&params[i], names[i], 32, i ? PARAM_OUT : PARAM_IN_OUT);
+		buf_set_u32(params[i].value, 0, 32, values[i]);
+	}
+	struct riscv_algorithm algo = {.common_magic = RISCV_COMMON_MAGIC};
+	int ret = target_run_algorithm(t, 0, NULL, ARRAY_SIZE(params), params,
+		H417_RAM, H417_RAM + 4, 12000, &algo);
+	if (ret == ERROR_OK && buf_get_u32(params[0].value, 0, 32))
+		ret = ERROR_FLASH_OPERATION_FAILED;
+	for (unsigned int i = 0; i < ARRAY_SIZE(params); i++)
+		destroy_reg_param(&params[i]);
+	return ret;
+}
+
+static int h417_program(struct flash_bank *bank, const uint8_t *data,
+		uint32_t offset, uint32_t count)
+{
+	static const uint8_t code[] = {
+#include "../../../contrib/loaders/flash/ch32h417/program.inc"
+	};
+	struct target *t = bank->target;
+	struct wch_bank *priv = bank->driver_priv;
+	const struct flash_sector *page = &bank->sectors[priv->allowed];
+	uint8_t original[H417_BUFFER + H417_CHUNK], check[sizeof(original)];
+	uint32_t span = H417_BUFFER + MIN(count, H417_CHUNK);
+	if (sizeof(code) > H417_BUFFER)
+		return ERROR_FAIL;
+	int ret = target_read_buffer(t, H417_RAM, span, original);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = target_write_buffer(t, H417_RAM, sizeof(code), code);
+	for (uint32_t i = 0; ret == ERROR_OK && i < count; i += H417_CHUNK) {
+		uint32_t len = MIN(count - i, H417_CHUNK);
+		ret = target_write_buffer(t, H417_RAM + H417_BUFFER, len, data + i);
+		if (ret == ERROR_OK)
+			ret = target_read_buffer(t, H417_RAM, H417_BUFFER + len, check);
+		if (ret != ERROR_OK)
+			break;
+		if (memcmp(code, check, sizeof(code)) || memcmp(check + H417_BUFFER, data + i, len)) {
+			ret = ERROR_FLASH_OPERATION_FAILED;
+			break;
+		}
+		/* Recheck the serial, both harts and protections after staging.
+		 * Never replay a failed program command. */
+		ret = h417_preflight(bank, priv->allowed);
+		if (ret != ERROR_OK)
+			break;
+		ret = h417_begin(t, H417_PG);
+		if (ret == ERROR_OK)
+			ret = h417_run(t, H417_CODE_BASE + offset + i, len, H417_CODE_BASE + page->offset);
+		ret = h417_finish(t, ret);
+	}
+	if (t->state != TARGET_HALTED ||
+			target_write_buffer(t, H417_RAM, span, original) != ERROR_OK ||
+			target_read_buffer(t, H417_RAM, span, check) != ERROR_OK ||
+			memcmp(original, check, span)) {
+		LOG_ERROR("Cannot verify CH32H417 SRAM restoration. Keep both harts halted.");
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	return ret;
+}
+
 static int wch_write(struct flash_bank *bank, const uint8_t *data,
 		uint32_t offset, uint32_t count)
 {
@@ -430,20 +534,18 @@ static int wch_write(struct flash_bank *bank, const uint8_t *data,
 	page->is_erased = -1;
 	if (!priv->h417) {
 		ret = ch582_worker(bank, CH582_WRITE, offset, data, count, NULL);
-		if (ret == ERROR_OK)
-			ret = wch_compare(bank, data, offset, count);
-		if (ret == ERROR_OK)
-			page->is_erased = 0;
-		return ret;
+	} else if (count >= 128) {
+		ret = h417_program(bank, data, offset, count);
+	} else {
+		ret = h417_begin(t, H417_PG);
+		for (uint32_t i = 0; ret == ERROR_OK && i < count; i += 2) {
+			ret = target_write_u16(t, H417_CODE_BASE + offset + i, le_to_h_u16(data + i));
+			if (ret == ERROR_OK)
+				ret = h417_wait(t, true);
+			keep_alive();
+		}
+		ret = h417_finish(t, ret);
 	}
-	ret = h417_begin(t, H417_PG);
-	for (uint32_t i = 0; ret == ERROR_OK && i < count; i += 2) {
-		ret = target_write_u16(t, H417_CODE_BASE + offset + i, le_to_h_u16(data + i));
-		if (ret == ERROR_OK)
-			ret = h417_wait(t, true);
-		keep_alive();
-	}
-	ret = h417_finish(t, ret);
 	if (ret == ERROR_OK)
 		ret = wch_compare(bank, data, offset, count);
 	if (ret == ERROR_OK)

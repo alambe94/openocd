@@ -7,4 +7,5 @@
 
 bool wchlink_flash_ready(uint32_t expected_chip, bool programming);
 
+int wchlink_read_code(uint32_t address, uint8_t *out, uint32_t count);
 #endif

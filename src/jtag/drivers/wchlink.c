@@ -27,6 +27,8 @@ static const GUID link_class = {0xf8d5edca, 0xb647, 0x4e9c,
 
 static HANDLE link_handle = INVALID_HANDLE_VALUE;
 static bool attached;
+static bool bulk_supported;
+static bool data_ready;
 static uint8_t family;
 static uint32_t chip_id;
 static wchar_t *bound_path;
@@ -39,6 +41,8 @@ static void link_close(void)
 		CloseHandle(link_handle);
 	link_handle = INVALID_HANDLE_VALUE;
 	attached = false;
+	bulk_supported = false;
+	data_ready = false;
 	chip_id = 0;
 	free(bound_path);
 	bound_path = NULL;
@@ -116,8 +120,7 @@ static bool link_ioctl(uint8_t *data, DWORD send, DWORD receive, DWORD *used)
 	return false;
 }
 
-/* The driver numbers pipes from zero. Use only command pipe 1, never
- * the bulk loader pipe. A failed or truncated exchange poisons the session. */
+/* Control messages use index zero. A truncated exchange poisons the session. */
 static int exchange(uint8_t opcode, const uint8_t *payload, size_t size,
 		uint8_t *reply, size_t expected)
 {
@@ -157,6 +160,47 @@ fail:
 	return ERROR_FAIL;
 }
 
+static int link_timeouts(uint32_t milliseconds)
+{
+	uint8_t timeouts[24] = {0x0f, 0, 0, 0, 16};
+	DWORD used;
+	for (unsigned int i = 8; i < sizeof(timeouts); i += 4)
+		h_u32_to_le(timeouts + i, milliseconds);
+	return link_ioctl(timeouts, sizeof(timeouts), sizeof(timeouts), &used) ? ERROR_OK : ERROR_FAIL;
+}
+
+/* A pending packet survives closing the native handle. Establish a clean
+ * stream before issuing the first read command. Only the driver's explicit
+ * empty-pipe timeout is a successful end marker. Bound recovery work. */
+static int link_prepare_data(void)
+{
+	if (data_ready)
+		return ERROR_OK;
+	if (link_timeouts(60) != ERROR_OK)
+		return ERROR_FAIL;
+	for (unsigned int i = 0; i <= 32; i++) {
+		uint8_t buf[LINK_HEADER + LINK_PACKET] = {1, 0, 1, 0, LINK_PACKET};
+		DWORD used;
+		if (!link_ioctl(buf, LINK_HEADER, sizeof(buf), &used))
+			return ERROR_FAIL;
+		uint32_t status = le_to_h_u32(buf);
+		uint32_t length = le_to_h_u32(buf + 4);
+		if (used == LINK_HEADER && status == WAIT_TIMEOUT && !length) {
+			if (link_timeouts(1500) != ERROR_OK)
+				return ERROR_FAIL;
+			if (i)
+				LOG_WARNING("Discarded %u stale LinkRV data packets before reading", i);
+			data_ready = true;
+			return ERROR_OK;
+		}
+		if (used != sizeof(buf) || status || length != LINK_PACKET)
+			break;
+	}
+	LOG_ERROR("Cannot establish an empty LinkRV data pipe");
+	link_close();
+	return ERROR_FAIL;
+}
+
 static int link_open(void)
 {
 	const char *serial = adapter_get_required_serial();
@@ -179,17 +223,14 @@ static int link_open(void)
 		LOG_ERROR("Could not bind LinkRV %s", serial);
 		goto fail;
 	}
-	DWORD used;
-	uint8_t timeouts[24] = {0x0f, 0, 0, 0, 16};
-	for (unsigned int i = 8; i < sizeof(timeouts); i += 4)
-		h_u32_to_le(timeouts + i, 1500);
-	if (!link_ioctl(timeouts, sizeof(timeouts), sizeof(timeouts), &used))
+	if (link_timeouts(1500) != ERROR_OK)
 		goto fail;
 
 	uint8_t info[4];
 	uint8_t request = 1;
 	if (exchange(0x0d, &request, 1, info, sizeof(info)) != ERROR_OK)
 		goto fail;
+	bulk_supported = info[0] == 2 && info[1] == 0x15 && info[2] == 0x12;
 	LOG_INFO("LinkRV serial %s, firmware bytes %02x %02x, variant %02x",
 		serial, info[0], info[1], info[2]);
 	return ERROR_OK;
@@ -215,6 +256,50 @@ bool wchlink_flash_ready(uint32_t expected_chip, bool programming)
 	if (!valid)
 		LOG_ERROR("Cannot confirm the bound LinkRV serial and interface");
 	return valid;
+}
+
+/* Native driver bulk IN index 1 corresponds to endpoint 0x82. Accept
+ * only the LinkE firmware tested with this exact reply framing. */
+int wchlink_read_code(uint32_t address, uint8_t *out, uint32_t count)
+{
+	if (!bulk_supported)
+		return ERROR_NOT_IMPLEMENTED;
+	if (!wchlink_flash_ready(0x4170052d, false) || !count || ((address | count) & 63) ||
+			address < 0x08000000 || address >= 0x080f0000 || count > 0x080f0000 - address)
+		return ERROR_FAIL;
+
+	if (link_prepare_data() != ERROR_OK)
+		return ERROR_FAIL;
+	while (count) {
+		uint32_t bytes = MIN(count, 16384U);
+		uint8_t region[8], op = 0x0c, status;
+		h_u32_to_be(region, address);
+		h_u32_to_be(region + 4, bytes);
+		if (exchange(3, region, sizeof(region), &status, 1) != ERROR_OK || status != 1 ||
+				exchange(2, &op, 1, &status, 1) != ERROR_OK || status != op)
+			goto fail;
+		for (uint32_t i = 0; i < bytes; i += LINK_PACKET) {
+			uint8_t buf[LINK_HEADER + LINK_PACKET] = {0};
+			DWORD used = 0;
+			buf[0] = 1;
+			buf[2] = 1;
+			buf[4] = LINK_PACKET;
+			if (!link_ioctl(buf, LINK_HEADER, sizeof(buf), &used) ||
+					used != sizeof(buf) || le_to_h_u32(buf) || le_to_h_u32(buf + 4) != LINK_PACKET)
+				goto fail;
+			for (unsigned int j = 0; j < LINK_PACKET; j += 4)
+				h_u32_to_le(out + i + j, be_to_h_u32(buf + LINK_HEADER + j));
+			keep_alive();
+		}
+		address += bytes;
+		out += bytes;
+		count -= bytes;
+	}
+	return ERROR_OK;
+fail:
+	LOG_ERROR("LinkRV bulk read failed at region 0x%08" PRIx32, address);
+	link_close();
+	return ERROR_FAIL;
 }
 
 static int link_quit(void)
