@@ -3552,7 +3552,7 @@ Experimental Windows WCH-LinkRV support using the installed WCH driver.
 Select the parent USB serial explicitly with @command{adapter serial}.
 This driver translates a single virtual JTAG DTM into LinkRV SDI requests
 for the standard RISC-V target. Physical JTAG, external reset, adapter
-speed selection and flash programming are unsupported. Attaching can
+speed selection and programming through the debug profile are unsupported. Attaching can
 halt the target. Resume each hart before ending a session.
 
 @example
@@ -3576,6 +3576,25 @@ resets, check the boot entries before diagnosing a transport failure.
 The driver bounds hart discovery by the selected chip because unused
 hart selectors can alias a real hart. Enumeration and all transfers use
 the selected device interface. Reconnect explicitly after removal.
+
+@strong{Experimental CodeFlash profile.} For inspection, load
+@file{target/wch-linkrv-flash.cfg} instead of the debug profile. Select
+@code{WCH_TARGET} and the serial in the same way, halt both harts on
+CH32H417 or the only hart on CH582M, and issue @command{flash probe 0}
+and @command{flash info 0}. The default bank is read-only. CH582M exposes
+only 448 KiB starting at zero, excluding data flash. CH32H417 exposes
+the physical bank at @code{0x08000000} on hart zero. Its controller
+configuration determines whether pages are 4 or 8 KiB.
+
+The optional @code{WCH_FLASH_SECTOR} setting is for bench development
+only. Programming has only been simulated. It requires one LinkRV,
+both harts halted, a dual-bank CH32H417 and a single decimal sector
+number from 0 through 119. An explicit erase of that sector and a blank
+readback are required before one halfword-aligned write. Another write
+requires another erase. The probe uses direct debug memory transfers
+without a RAM loader. The expected erased pattern is specific to the
+test board and still needs physical verification. No CH582M writes,
+bulk erase, reset or option-byte operations are implemented.
 
 @deffn {Config Command} {wchlink probe}
 Read the selected probe version without target attachment. For example,

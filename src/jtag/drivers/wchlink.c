@@ -14,6 +14,7 @@
 #include <jtag/adapter.h>
 #include <cfgmgr32.h>
 #include <setupapi.h>
+#include "wchlink.h"
 
 #define LINK_IOCTL 0x00223cdc
 #define LINK_HEADER 8
@@ -27,6 +28,7 @@ static const GUID link_class = {0xf8d5edca, 0xb647, 0x4e9c,
 static HANDLE link_handle = INVALID_HANDLE_VALUE;
 static bool attached;
 static uint8_t family;
+static uint32_t chip_id;
 static unsigned int ir;
 static uint8_t pending[6];
 
@@ -36,11 +38,12 @@ static void link_close(void)
 		CloseHandle(link_handle);
 	link_handle = INVALID_HANDLE_VALUE;
 	attached = false;
+	chip_id = 0;
 }
 
 /* Match the real USB parent of MI_00. Reject ambiguous enumerations and
  * never open a link by its ordinal. Recheck the path after CreateFile. */
-static wchar_t *link_path(const char *serial)
+static wchar_t *link_path(const char *serial, bool exclusive)
 {
 	const wchar_t child[] = L"USB\\VID_1A86&PID_8010&MI_00\\";
 	const wchar_t parent[] = L"USB\\VID_1A86&PID_8010\\";
@@ -54,6 +57,10 @@ static wchar_t *link_path(const char *serial)
 		SP_DEVICE_INTERFACE_DATA intf = {.cbSize = sizeof(intf)};
 		if (!SetupDiEnumDeviceInterfaces(devices, NULL, &link_class, i, &intf)) {
 			complete = GetLastError() == ERROR_NO_MORE_ITEMS;
+			break;
+		}
+		if (exclusive && i != 0) {
+			LOG_ERROR("Disconnect other LinkRV probes before programming");
 			break;
 		}
 		SP_DEVINFO_DATA dev = {.cbSize = sizeof(dev)};
@@ -158,14 +165,14 @@ static int link_open(void)
 		LOG_ERROR("LinkRV requires adapter serial");
 		return ERROR_FAIL;
 	}
-	wchar_t *path = link_path(serial);
+	wchar_t *path = link_path(serial, false);
 	if (!path) {
 		LOG_ERROR("No unique LinkRV interface for %s", serial);
 		return ERROR_FAIL;
 	}
 	link_handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	wchar_t *check = link_path(serial);
+	wchar_t *check = link_path(serial, false);
 	bool valid = check && !_wcsicmp(check, path);
 	free(check);
 	free(path);
@@ -190,6 +197,23 @@ static int link_open(void)
 fail:
 	link_close();
 	return ERROR_FAIL;
+}
+
+/* Never reopen a link from a flash request. A programming session also
+ * requires that the selected serial is the only present LinkRV interface. */
+bool wchlink_flash_ready(uint32_t expected_chip, bool programming)
+{
+	if (!attached || chip_id != expected_chip)
+		return false;
+	if (!programming)
+		return true;
+	const char *serial = adapter_get_required_serial();
+	if (!serial || !*serial)
+		return false;
+	wchar_t *path = link_path(serial, true);
+	bool unique = path != NULL;
+	free(path);
+	return unique;
 }
 
 static int link_quit(void)
@@ -232,6 +256,7 @@ static int link_init(void)
 		link_quit();
 		return ERROR_FAIL;
 	}
+	chip_id = be_to_h_u32(chip + 1);
 	ir = 0;
 	memset(pending, 0, sizeof(pending));
 	return ERROR_OK;
