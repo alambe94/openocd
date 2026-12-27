@@ -161,6 +161,9 @@ struct adapter_driver *adapter_drivers[] = {
 #if BUILD_VSLLINK == 1
 		&vsllink_adapter_driver,
 #endif
+#if IS_WIN32
+		&wchlink_adapter_driver,
+#endif
 #if BUILD_XDS110 == 1
 		&xds110_adapter_driver,
 #endif
