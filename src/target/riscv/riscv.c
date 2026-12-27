@@ -16,6 +16,9 @@
 #include "target/target_type.h"
 #include <target/smp.h>
 #include "jtag/jtag.h"
+#if IS_WIN32
+#include <jtag/drivers/wchlink.h>
+#endif
 #include "target/register.h"
 #include "target/breakpoints.h"
 #include "helper/base64.h"
@@ -931,6 +934,17 @@ static unsigned int count_trailing_ones(riscv_reg_t reg)
 	return riscv_reg_bits;
 }
 
+/* Only the native LinkRV adapter can confirm the exact attached chip ID.
+ * Do not infer nonstandard triggers from a failed CSR access or misa. */
+static bool linkrv_chip(uint32_t chip)
+{
+#if IS_WIN32
+	return wchlink_flash_ready(chip, false);
+#else
+	return false;
+#endif
+}
+
 static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdata1, riscv_reg_t tdata2)
 {
 	int ret;
@@ -995,6 +1009,11 @@ static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdat
 		/* For mcontrol triggers, we don't care about
 		 * the value in the read-only "maskmax" field.
 		 */
+		/* CH32H417 reads dmode as zero for an exact execute breakpoint.
+		 * Require the entire measured encoding, including Debug Mode
+		 * action. Retain exact address checking and all watchpoint checks. */
+		if (tdata1 == 0x2800104c && tdata1_rb == 0x2000104c && linkrv_chip(0x4170052d))
+			tdata1_ignore_mask |= CSR_MCONTROL_DMODE(32);
 		tdata1_ignore_mask |= CSR_MCONTROL_MASKMAX(riscv_xlen(target));
 		tdata1_ignore_mask |= !misa_s ? CSR_MCONTROL_S : 0;
 		tdata1_ignore_mask |= !misa_u ? CSR_MCONTROL_U : 0;
@@ -1072,6 +1091,52 @@ static int set_trigger(struct target *target, unsigned int idx, riscv_reg_t tdat
 	return ERROR_OK;
 }
 
+/* CH582M tselect chooses an address, but tdata1 controls all four
+ * comparators. Bits 24+n enable slot n, 16+n report a hit and 8+n select
+ * debug rather than a breakpoint exception. Bits 6/3 enable M/U mode. */
+#define CH582_TRIGGER_MODES (BIT(6) | BIT(3))
+#define CH582_TRIGGER_ENABLE(n) (BIT(24 + (n)) | BIT(8 + (n)))
+#define CH582_TRIGGER_HIT(n) BIT(16 + (n))
+
+static int ch582_trigger_control(struct target *target, riscv_reg_t value)
+{
+	riscv_reg_t check;
+	if (riscv_reg_set(target, GDB_REGNO_TDATA1, value) != ERROR_OK ||
+			riscv_reg_get(target, &check, GDB_REGNO_TDATA1) != ERROR_OK || check != value)
+		return ERROR_FAIL;
+	return ERROR_OK;
+}
+
+static int ch582_trigger(struct target *target, unsigned int idx, const struct trigger *trigger)
+{
+	riscv_reg_t ctrl;
+	if (idx >= 4 || riscv_reg_set(target, GDB_REGNO_TSELECT, idx) != ERROR_OK ||
+			riscv_reg_get(target, &ctrl, GDB_REGNO_TDATA1) != ERROR_OK)
+		return ERROR_FAIL;
+	if (!trigger) {
+		ctrl &= ~(CH582_TRIGGER_ENABLE(idx) | CH582_TRIGGER_HIT(idx));
+		if (ctrl == CH582_TRIGGER_MODES)
+			ctrl = 0;
+		if (ch582_trigger_control(target, ctrl) != ERROR_OK)
+			return ERROR_FAIL;
+		return riscv_reg_set(target, GDB_REGNO_TDATA2, 0);
+	}
+
+	if (ctrl & (CH582_TRIGGER_ENABLE(idx) | CH582_TRIGGER_HIT(idx)))
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	riscv_reg_t old, check;
+	if (riscv_reg_get(target, &old, GDB_REGNO_TDATA2) != ERROR_OK)
+		return ERROR_FAIL;
+	if (riscv_reg_set(target, GDB_REGNO_TDATA2, trigger->address) != ERROR_OK ||
+			riscv_reg_get(target, &check, GDB_REGNO_TDATA2) != ERROR_OK || check != trigger->address ||
+			ch582_trigger_control(target, ctrl | CH582_TRIGGER_MODES | CH582_TRIGGER_ENABLE(idx)) != ERROR_OK) {
+		if (ch582_trigger_control(target, ctrl) == ERROR_OK)
+			riscv_reg_set(target, GDB_REGNO_TDATA2, old);
+		return ERROR_FAIL;
+	}
+	return ERROR_OK;
+}
+
 static int maybe_add_trigger_t1(struct target *target, struct trigger *trigger)
 {
 	int ret;
@@ -1090,9 +1155,19 @@ static int maybe_add_trigger_t1(struct target *target, struct trigger *trigger)
 	const uint32_t bpcontrol_bpaction = 0xff << 11;
 
 	unsigned int idx = 0;
+	if (!trigger->is_execute && linkrv_chip(0x82000000))
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 	ret = find_next_free_trigger(target, CSR_TDATA1_TYPE_LEGACY, false, &idx);
 	if (ret != ERROR_OK)
 		return ret;
+	if (linkrv_chip(0x82000000)) {
+		if (r->reserved_triggers[idx])
+			return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+		ret = ch582_trigger(target, idx, trigger);
+		if (ret == ERROR_OK)
+			r->trigger_unique_id[idx] = trigger->unique_id;
+		return ret;
+	}
 
 	if (riscv_reg_get(target, &tdata1, GDB_REGNO_TDATA1) != ERROR_OK)
 		return ERROR_FAIL;
@@ -1818,8 +1893,16 @@ static int remove_trigger(struct target *target, int unique_id)
 	bool done = false;
 	for (unsigned int i = 0; i < r->trigger_count; i++) {
 		if (r->trigger_unique_id[i] == unique_id) {
-			riscv_reg_set(target, GDB_REGNO_TSELECT, i);
-			riscv_reg_set(target, GDB_REGNO_TDATA1, 0);
+			if (linkrv_chip(0x82000000)) {
+				result = ch582_trigger(target, i, NULL);
+				if (result != ERROR_OK) {
+					riscv_reg_set(target, GDB_REGNO_TSELECT, tselect);
+					return result;
+				}
+			} else {
+				riscv_reg_set(target, GDB_REGNO_TSELECT, i);
+				riscv_reg_set(target, GDB_REGNO_TDATA1, 0);
+			}
 			r->trigger_unique_id[i] = -1;
 			LOG_TARGET_DEBUG(target, "Stop using resource %d for bp %d",
 				i, unique_id);
@@ -2036,6 +2119,11 @@ static int riscv_trigger_detect_hit_bits(struct target *target, int64_t *unique_
 			hit_mask = CSR_ETRIGGER_HIT(riscv_xlen(target));
 			break;
 		default:
+			if (type == 0 && i < 4 && linkrv_chip(0x82000000)) {
+				hit_mask = CH582_TRIGGER_HIT(i);
+				*need_single_step = true;
+				break;
+			}
 			LOG_TARGET_DEBUG(target, "Trigger %u has unknown type %d", i, type);
 			continue;
 		}
@@ -6582,6 +6670,12 @@ static int get_trigger_types(struct target *target, unsigned int *trigger_tinfo,
 	if (riscv_reg_get(target, &tinfo, GDB_REGNO_TINFO) == ERROR_OK) {
 		/* tinfo.INFO == 1: trigger doesn’t exist
 		 * tinfo == 0 or tinfo.INFO != 1 and tinfo LSB is set: invalid tinfo */
+		/* CH582M implements legacy execute slots with no type field.
+		 * check_if_trigger_exists already required a tselect round trip. */
+		if (!tinfo && !tdata1 && linkrv_chip(0x82000000)) {
+			*trigger_tinfo = BIT(CSR_TDATA1_TYPE_LEGACY);
+			return ERROR_OK;
+		}
 		if (tinfo == 0 || tinfo & 0x1)
 			return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 		*trigger_tinfo = tinfo;

@@ -19,6 +19,7 @@ static BOOL request(uint8_t *buf, DWORD size, DWORD *used);
 #define DeviceIoControl(h, code, in, len, out, size, used, ov) request(out, size, used)
 #define CloseHandle(h) ((void)0)
 #define keep_alive() ((void)0)
+#define alive_sleep(ms) ((void)0)
 #undef LOG_ERROR
 #undef LOG_WARNING
 #define LOG_ERROR(...) ((void)0)
@@ -28,7 +29,18 @@ static BOOL request(uint8_t *buf, DWORD size, DWORD *used);
 static BOOL request(uint8_t *buf, DWORD size, DWORD *used)
 {
 	*used = size;
-	if (buf[0] == 15) {
+	if (buf[2] == 2 && buf[9] == 0x0b) {
+		assert(!response && size == 12 && buf[8] == 0x81 && buf[10] == 1 && buf[11] == 1);
+		response = 0x0b;
+	} else if (buf[2] == 1 && response == 0x0b) {
+		buf[8] = 0x82;
+		buf[9] = response;
+		buf[10] = 1;
+		buf[11] = bad_timeout ? 2 : 1;
+		h_u32_to_le(buf + 4, 4);
+		*used = short_packet ? 11 : 12;
+		response = 0;
+	} else if (buf[0] == 15) {
 		unsigned int ms = timeout_calls++ ? 1500 : 60;
 		for (int i = 8; i < 24; i += 4)
 			assert(le_to_h_u32(buf + i) == ms);
@@ -115,6 +127,14 @@ int main(void)
 	bulk_supported = false;
 	assert(wchlink_read_code(base, data, 64) == ERROR_NOT_IMPLEMENTED && !timeout_calls);
 	link_close();
-	puts("PASS LinkRV bulk pipe synchronization, framing, region and failure checks");
+	start_case();
+	assert(link_reset_run() == ERROR_OK && !response);
+	bad_timeout = true;
+	assert(link_reset_run() == ERROR_FAIL && !response);
+	link_close();
+	start_case();
+	short_packet = true;
+	assert(link_reset_run() == ERROR_FAIL && !attached && !response);
+	puts("PASS LinkRV bulk pipe synchronization, framing, reset and failure checks");
 	return 0;
 }

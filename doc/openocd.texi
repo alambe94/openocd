@@ -3577,6 +3577,20 @@ The driver bounds hart discovery by the selected chip because unused
 hart selectors can alias a real hart. Enumeration and all transfers use
 the selected device interface. Reconnect explicitly after removal.
 
+The tested CH582M has four shared-control execute comparators. Use
+hardware breakpoints for code in flash. Data watchpoints have not
+been qualified. If another tool has armed a comparator, clear it in
+that tool before connecting. On dual-bank CH32H417 the V3F boot code
+starts V5F. Let that handoff complete before attaching GDB to hart one.
+To serve only the V5F, disable the global port before loading the
+configuration and override the selected target before initialization.
+
+@example
+openocd -c "adapter serial SERIAL" -c "set WCH_TARGET ch32h417" \
+  -c "gdb port disabled" -c "tcl port disabled" -c "telnet port disabled" \
+  -f target/wch-linkrv.cfg -c "ch32h417.cpu.1 configure -gdb-port 3353"
+@end example
+
 @strong{Experimental CodeFlash profile.} For inspection, load
 @file{target/wch-linkrv-flash.cfg} instead of the debug profile. Select
 @code{WCH_TARGET} and the serial in the same way, halt both harts on
@@ -3637,6 +3651,12 @@ sector erase. Regenerate the worker using
 toolchain. Use @option{--check} to compare against the included bytes.
 @end itemize
 
+Each synchronous erase or program command saves its full SRAM work
+area once. All sectors in that command share the backup. The driver
+restores the area and verifies it on success or failure while the
+target is still halted and accessible. Losing the probe can prevent
+restoration. Stop and recover before resuming the application.
+
 One successful @command{flash erase_sector} and blank check allow one
 write attempt inside the erased range. Each new erase replaces that
 permission. An interrupted write requires a fresh erase. After erasing, the
@@ -3674,6 +3694,22 @@ controller and SRAM state, then recover using the verified backup.
 Compare the complete bank with the intended image before resuming.
 Separate write requests each require their own erase. Merge segments
 sharing a sector before programming.
+
+When a CH32H417 ELF contains flash load addresses relative to zero,
+pass @code{0x08000000} as the relocation offset to @command{flash write_image}.
+Do not relocate an ELF with physical flash addresses. For a two-image
+application with disjoint sectors, program and verify V5F first and
+the V3F boot image last. Check all file-backed segments and both
+sector ranges independently.
+
+@deffn {Command} {wchlink reset_on_exit}
+Request a LinkRV soft reset after register cleanup at session exit.
+Use immediately before @command{shutdown}. Check the log for
+@code{LinkRV reset acknowledged}. The tested probes left the harts
+at PC zero. Reconnect, select hart zero and issue @command{resume}
+to start the verified boot code. Use a fresh debugger session once
+the application has started. This command does not assert SRST.
+@end deffn
 
 @deffn {Command} {wch_ch582_crc} bank_id code|data
 With an explicit CH582M test sector and the hart halted, compute CRC32

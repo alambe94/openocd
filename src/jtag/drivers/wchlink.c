@@ -27,6 +27,7 @@ static const GUID link_class = {0xf8d5edca, 0xb647, 0x4e9c,
 
 static HANDLE link_handle = INVALID_HANDLE_VALUE;
 static bool attached;
+static bool reset_on_exit;
 static bool bulk_supported;
 static bool data_ready;
 static uint8_t family;
@@ -41,6 +42,7 @@ static void link_close(void)
 		CloseHandle(link_handle);
 	link_handle = INVALID_HANDLE_VALUE;
 	attached = false;
+	reset_on_exit = false;
 	bulk_supported = false;
 	data_ready = false;
 	chip_id = 0;
@@ -302,10 +304,30 @@ fail:
 	return ERROR_FAIL;
 }
 
+static int link_reset_run(void)
+{
+	uint8_t request = 1;
+	uint8_t ack;
+	int ret = exchange(0x0b, &request, 1, &ack, 1);
+	if (ret == ERROR_OK && ack != request) {
+		LOG_ERROR("Unexpected LinkRV reset response %02x", ack);
+		ret = ERROR_FAIL;
+	}
+	if (ret == ERROR_OK)
+		LOG_INFO("LinkRV reset acknowledged");
+	alive_sleep(300);
+	return ret;
+}
+
 static int link_quit(void)
 {
 	int result = ERROR_OK;
-	if (attached) {
+	if (attached && reset_on_exit) {
+		if (wchlink_flash_ready(family == LINK_CH582 ? 0x82000000 : 0x4170052d, true))
+			result = link_reset_run();
+		else
+			result = ERROR_FAIL;
+	} else if (attached) {
 		uint8_t end = 0xff;
 		uint8_t ack;
 		result = exchange(0x0d, &end, 1, &ack, 1);
@@ -464,7 +486,25 @@ COMMAND_HANDLER(link_probe_command)
 	return result;
 }
 
+/* Defer reset until target teardown has flushed cached registers. */
+COMMAND_HANDLER(link_reset_on_exit_command)
+{
+	if (CMD_ARGC)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	if (!wchlink_flash_ready(family == LINK_CH582 ? 0x82000000 : 0x4170052d, true))
+		return ERROR_FAIL;
+	reset_on_exit = true;
+	return ERROR_OK;
+}
+
 static const struct command_registration link_commands[] = {
+	{
+		.name = "reset_on_exit",
+		.mode = COMMAND_EXEC,
+		.handler = link_reset_on_exit_command,
+		.usage = "",
+		.help = "Soft reset on session exit. Use immediately before shutdown",
+	},
 	{
 		.name = "family",
 		.mode = COMMAND_CONFIG,
