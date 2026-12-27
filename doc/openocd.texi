@@ -3547,6 +3547,47 @@ opendous-jtag is a freely programmable USB adapter.
 This is the Keil ULINK v1 JTAG debugger.
 @end deffn
 
+@deffn {Interface Driver} {wchlink}
+Experimental Windows WCH-LinkRV support using the installed WCH driver.
+Select the parent USB serial explicitly with @command{adapter serial}.
+This driver translates a single virtual JTAG DTM into LinkRV SDI requests
+for the standard RISC-V target. Physical JTAG, external reset, adapter
+speed selection and flash programming are unsupported. Attaching can
+halt the target. Resume each hart before ending a session.
+
+@example
+openocd -c "adapter serial SERIAL" -c "set WCH_TARGET ch32h417" -f target/wch-linkrv.cfg
+@end example
+
+Use @code{ch582} for a CH582M or @code{ch32h417} for both CH32H417 harts.
+The latter exposes two consecutive GDB ports, starting with hart zero.
+For simultaneous probes, run one process per serial and use different
+GDB, Tcl and telnet ports. For example, start a second instance with
+@example
+openocd -c "adapter serial SECOND" -c "set WCH_TARGET ch582" \
+  -c "gdb port 3340" -c "tcl port disabled" -c "telnet port disabled" \
+  -f target/wch-linkrv.cfg
+@end example
+
+When a GDB client detaches, its hart resumes. Make sure both CH32H417
+harts have valid code to execute. A reset during application startup
+can disrupt a client on the other hart. If OpenOCD reports unexpected
+resets, check the boot entries before diagnosing a transport failure.
+The driver bounds hart discovery by the selected chip because unused
+hart selectors can alias a real hart. Enumeration and all transfers use
+the selected device interface. Reconnect explicitly after removal.
+
+@deffn {Config Command} {wchlink probe}
+Read the selected probe version without target attachment. For example,
+@example
+openocd -c noinit -c "adapter driver wchlink" -c "adapter serial SERIAL" -c "wchlink probe" -c shutdown
+@end example
+@end deffn
+@deffn {Config Command} {wchlink family} ch582|ch32h417
+Require a compatible chip ID before RISC-V examination.
+@end deffn
+@end deffn
+
 @deffn {Interface Driver} {xds110}
 The XDS110 is included as the embedded debug probe on many Texas Instruments
 LaunchPad evaluation boards. The XDS110 is also available as a stand-alone USB

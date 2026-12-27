@@ -65,6 +65,10 @@ endif
 if PARPORT
 DRIVERFILES += %D%/parport.c
 endif
+if IS_WIN32
+DRIVERFILES += %D%/wchlink.c
+%C%_libocdjtagdrivers_la_LIBADD += -lsetupapi -lcfgmgr32
+endif
 if DUMMY
 DRIVERFILES += %D%/dummy.c
 endif

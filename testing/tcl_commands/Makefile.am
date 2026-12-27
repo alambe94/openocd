@@ -9,6 +9,10 @@ TESTS += \
 	test-target-smp-command.cfg
 endif
 
+if IS_WIN32
+TESTS += test-wchlink.cfg test-wchlink-ch582.cfg
+endif
+
 if XDS110
 TESTS += test-cc27xx.cfg
 endif
