@@ -29,6 +29,7 @@ static HANDLE link_handle = INVALID_HANDLE_VALUE;
 static bool attached;
 static uint8_t family;
 static uint32_t chip_id;
+static wchar_t *bound_path;
 static unsigned int ir;
 static uint8_t pending[6];
 
@@ -39,11 +40,13 @@ static void link_close(void)
 	link_handle = INVALID_HANDLE_VALUE;
 	attached = false;
 	chip_id = 0;
+	free(bound_path);
+	bound_path = NULL;
 }
 
 /* Match the real USB parent of MI_00. Reject ambiguous enumerations and
  * never open a link by its ordinal. Recheck the path after CreateFile. */
-static wchar_t *link_path(const char *serial, bool exclusive)
+static wchar_t *link_path(const char *serial)
 {
 	const wchar_t child[] = L"USB\\VID_1A86&PID_8010&MI_00\\";
 	const wchar_t parent[] = L"USB\\VID_1A86&PID_8010\\";
@@ -57,10 +60,6 @@ static wchar_t *link_path(const char *serial, bool exclusive)
 		SP_DEVICE_INTERFACE_DATA intf = {.cbSize = sizeof(intf)};
 		if (!SetupDiEnumDeviceInterfaces(devices, NULL, &link_class, i, &intf)) {
 			complete = GetLastError() == ERROR_NO_MORE_ITEMS;
-			break;
-		}
-		if (exclusive && i != 0) {
-			LOG_ERROR("Disconnect other LinkRV probes before programming");
 			break;
 		}
 		SP_DEVINFO_DATA dev = {.cbSize = sizeof(dev)};
@@ -165,17 +164,17 @@ static int link_open(void)
 		LOG_ERROR("LinkRV requires adapter serial");
 		return ERROR_FAIL;
 	}
-	wchar_t *path = link_path(serial, false);
+	wchar_t *path = link_path(serial);
 	if (!path) {
 		LOG_ERROR("No unique LinkRV interface for %s", serial);
 		return ERROR_FAIL;
 	}
 	link_handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	wchar_t *check = link_path(serial, false);
+	wchar_t *check = link_path(serial);
 	bool valid = check && !_wcsicmp(check, path);
 	free(check);
-	free(path);
+	bound_path = path;
 	if (link_handle == INVALID_HANDLE_VALUE || !valid) {
 		LOG_ERROR("Could not bind LinkRV %s", serial);
 		goto fail;
@@ -199,21 +198,23 @@ fail:
 	return ERROR_FAIL;
 }
 
-/* Never reopen a link from a flash request. A programming session also
- * requires that the selected serial is the only present LinkRV interface. */
+/* A second probe is independent. Recheck only the selected USB parent
+ * and the path bound to our still-open exclusive handle. Never auto-reopen. */
 bool wchlink_flash_ready(uint32_t expected_chip, bool programming)
 {
-	if (!attached || chip_id != expected_chip)
+	if (!attached || !bound_path || link_handle == INVALID_HANDLE_VALUE || chip_id != expected_chip)
 		return false;
 	if (!programming)
 		return true;
 	const char *serial = adapter_get_required_serial();
 	if (!serial || !*serial)
 		return false;
-	wchar_t *path = link_path(serial, true);
-	bool unique = path != NULL;
+	wchar_t *path = link_path(serial);
+	bool valid = path && !_wcsicmp(bound_path, path);
 	free(path);
-	return unique;
+	if (!valid)
+		LOG_ERROR("Cannot confirm the bound LinkRV serial and interface");
+	return valid;
 }
 
 static int link_quit(void)

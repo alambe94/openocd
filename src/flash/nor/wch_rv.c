@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * WCH-LinkRV application flash. CH32H417RM, FLASH controller and memory map.
- * Use normal halfword programming through the halted core's debug memory
- * interface. No RAM loader, option writes, mass erase or protection changes.
+ * CH32H417 uses normal halfword writes through the debug memory interface.
+ * CH582M uses a temporary SRAM routine. No option writes or mass erase.
  */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -10,6 +10,8 @@
 
 #include "imp.h"
 #include <helper/time_support.h>
+#include <target/algorithm.h>
+#include <target/riscv/riscv.h>
 #include <jtag/drivers/wchlink.h>
 
 #define CH582_CODE_SIZE 0x70000
@@ -50,14 +52,14 @@ FLASH_BANK_COMMAND_HANDLER(wch_bank_command)
 	if (h417) {
 		if (bank->base != H417_CODE_BASE || bank->size)
 			return ERROR_FLASH_BANK_INVALID;
-		if (CMD_ARGC == 7) {
-			COMMAND_PARSE_NUMBER(uint, CMD_ARGV[6], sector);
-			if (sector >= H417_PAGE_COUNT)
-				return ERROR_FLASH_SECTOR_INVALID;
-		}
 	} else if (strcmp(target_name(bank->target), "ch582.cpu.0") ||
-			bank->base || bank->size != CH582_CODE_SIZE || CMD_ARGC != 6) {
+			bank->base || bank->size != CH582_CODE_SIZE) {
 		return ERROR_FLASH_BANK_INVALID;
+	}
+	if (CMD_ARGC == 7) {
+		COMMAND_PARSE_NUMBER(uint, CMD_ARGV[6], sector);
+		if (!sector || sector >= (h417 ? H417_PAGE_COUNT : CH582_CODE_SIZE / 4096))
+			return ERROR_FLASH_SECTOR_INVALID;
 	}
 
 	struct wch_bank *priv = calloc(1, sizeof(*priv));
@@ -212,13 +214,128 @@ static int h417_finish(struct target *t, int result)
 	return result;
 }
 
+/* The worker is linked at a fixed SRAM address, with separate code, one
+ * 256-byte payload and stack. Preserve and verify all touched RAM. */
+#define CH582_RAM 0x20005000
+#define CH582_RAM_SIZE 2048
+#define CH582_BUFFER 1536
+#define CH582_CRC_CODE 0
+#define CH582_CRC_DATA 1
+#define CH582_ERASE 2
+#define CH582_WRITE 3
+
+static int ch582_worker(struct flash_bank *bank, unsigned int op,
+		uint32_t offset, const uint8_t *data, uint32_t length, uint32_t *crc)
+{
+	static const uint8_t code[] = {
+#include "../../../contrib/loaders/flash/ch582/code.inc"
+	};
+	struct target *t = bank->target;
+	struct wch_bank *priv = bank->driver_priv;
+	if (priv->h417 || priv->allowed == UINT_MAX || !priv->allowed ||
+			priv->allowed >= CH582_CODE_SIZE / 4096 ||
+			!wchlink_flash_ready(0x82000000, true))
+		return ERROR_FLASH_PROTECTED;
+	if (target_poll(t) != ERROR_OK || t->state != TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+	if (op >= CH582_ERASE && (offset / 4096 != priv->allowed || length > 4096 - offset % 4096))
+		return ERROR_FLASH_DST_OUT_OF_BANK;
+	if (op == CH582_WRITE && (!data || !length || length > 256 - offset % 256))
+		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
+	if (op == CH582_ERASE && (length != 4096 || offset % 4096))
+		return ERROR_FLASH_SECTOR_INVALID;
+	uint8_t cfg;
+	if (target_read_u8(t, 0x40001044, &cfg) != ERROR_OK || cfg & 0xf0 ||
+			sizeof(code) > CH582_BUFFER)
+		return ERROR_FLASH_PROTECTED;
+
+	uint8_t original[CH582_RAM_SIZE], check[CH582_RAM_SIZE];
+	int ret = target_read_buffer(t, CH582_RAM, sizeof(original), original);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = target_write_buffer(t, CH582_RAM, sizeof(code), code);
+	if (ret == ERROR_OK && data)
+		ret = target_write_buffer(t, CH582_RAM + CH582_BUFFER, length, data);
+	if (ret == ERROR_OK)
+		ret = target_read_buffer(t, CH582_RAM, sizeof(check), check);
+	if (ret == ERROR_OK && (memcmp(code, check, sizeof(code)) ||
+			(data && memcmp(check + CH582_BUFFER, data, length))))
+		ret = ERROR_FLASH_OPERATION_FAILED;
+	if (ret == ERROR_OK && !wchlink_flash_ready(0x82000000, true))
+		ret = ERROR_FLASH_PROTECTED;
+	if (ret == ERROR_OK) {
+		struct reg_param params[5];
+		const char *const names[] = {"a0", "a1", "a2", "a3", "sp"};
+		const uint32_t values[] = {op, offset, length, CH582_RAM + CH582_BUFFER,
+			CH582_RAM + CH582_RAM_SIZE};
+		for (unsigned int i = 0; i < ARRAY_SIZE(params); i++) {
+			init_reg_param(&params[i], names[i], 32, i < 2 ? PARAM_IN_OUT : PARAM_OUT);
+			buf_set_u32(params[i].value, 0, 32, values[i]);
+		}
+		struct riscv_algorithm algo = {.common_magic = RISCV_COMMON_MAGIC};
+		ret = target_run_algorithm(t, 0, NULL, ARRAY_SIZE(params), params,
+			CH582_RAM, CH582_RAM + 4, 12000, &algo);
+		if (ret == ERROR_OK && buf_get_u32(params[0].value, 0, 32)) {
+			LOG_ERROR("CH582M worker rejected or failed operation %u", op);
+			ret = ERROR_FLASH_OPERATION_FAILED;
+		}
+		if (ret == ERROR_OK && crc)
+			*crc = buf_get_u32(params[1].value, 0, 32);
+		for (unsigned int i = 0; i < ARRAY_SIZE(params); i++)
+			destroy_reg_param(&params[i]);
+	}
+
+	if (t->state != TARGET_HALTED ||
+			target_write_buffer(t, CH582_RAM, sizeof(original), original) != ERROR_OK ||
+			target_read_buffer(t, CH582_RAM, sizeof(check), check) != ERROR_OK ||
+			memcmp(original, check, sizeof(check))) {
+		LOG_ERROR("Could not verify CH582M SRAM restoration. Keep target halted.");
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	uint8_t restored;
+	if (target_read_u8(t, 0x40001044, &restored) != ERROR_OK || (restored ^ cfg) & 0xf0)
+		return ERROR_FLASH_OPERATION_FAILED;
+	return ret;
+}
+
+COMMAND_HANDLER(wch_crc)
+{
+	if (CMD_ARGC != 2)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	struct flash_bank *bank;
+	int ret = CALL_COMMAND_HANDLER(flash_command_get_bank, 0, &bank);
+	if (ret != ERROR_OK)
+		return ret;
+	if (bank->driver != &wch_rv_flash || bank->target != get_current_target(CMD_CTX))
+		return ERROR_FLASH_BANK_INVALID;
+	if (strcmp(CMD_ARGV[1], "code") && strcmp(CMD_ARGV[1], "data"))
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	uint32_t crc;
+	unsigned int op = !strcmp(CMD_ARGV[1], "code") ? CH582_CRC_CODE : CH582_CRC_DATA;
+	ret = ch582_worker(bank, op, 0, NULL, 0, &crc);
+	if (ret == ERROR_OK)
+		command_print(CMD, "CH582M %s CRC32 0x%08" PRIx32, CMD_ARGV[1], crc);
+	return ret;
+}
+
+static const struct command_registration wch_commands[] = {
+	{
+		.name = "wch_ch582_crc",
+		.handler = wch_crc,
+		.mode = COMMAND_EXEC,
+		.help = "Calculate CH582M code or data CRC32 using temporary SRAM",
+		.usage = "bank_id code|data",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 /* Compare via the physical mapping. Only a successful erase in this session
  * can authorize a write. The observed dual-bank erase word is 0xe339e339. */
 static int wch_compare(struct flash_bank *bank, const uint8_t *expected, uint32_t offset, uint32_t count)
 {
 	if (offset > bank->size || count > bank->size - offset)
 		return ERROR_FLASH_DST_OUT_OF_BANK;
-	if (!expected && (count & 1))
+	if (!expected && (count & 3))
 		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
 	uint8_t data[256];
 	for (uint32_t i = 0; i < count; i += sizeof(data)) {
@@ -227,16 +344,33 @@ static int wch_compare(struct flash_bank *bank, const uint8_t *expected, uint32_
 		if (ret != ERROR_OK)
 			return ret;
 		if (expected) {
-			if (memcmp(data, expected + i, n))
+			if (memcmp(data, expected + i, n)) {
+				LOG_ERROR("CodeFlash readback mismatch in %" PRIu32 " bytes at offset 0x%08" PRIx32,
+					n, offset + i);
 				return ERROR_FLASH_OPERATION_FAILED;
+			}
 		} else {
-			for (uint32_t j = 0; j < n; j += 2) {
-				if (le_to_h_u16(data + j) != 0xe339)
+			struct wch_bank *priv = bank->driver_priv;
+			uint32_t blank = priv->h417 ? 0xe339e339 : 0xf3f9bda9;
+			for (uint32_t j = 0; j < n; j += 4) {
+				if (le_to_h_u32(data + j) != blank)
 					return ERROR_FLASH_SECTOR_NOT_ERASED;
 			}
 		}
 	}
 	return ERROR_OK;
+}
+
+static int h417_erase(struct target *t, struct flash_sector *page)
+{
+	int ret = h417_begin(t, H417_PER);
+	if (ret == ERROR_OK)
+		ret = target_write_u32(t, H417_ADDR, H417_CODE_BASE + page->offset);
+	if (ret == ERROR_OK)
+		ret = target_write_u32(t, H417_CTRL, H417_FLOCK | H417_PER | H417_START);
+	if (ret == ERROR_OK)
+		ret = h417_wait(t, true);
+	return h417_finish(t, ret);
 }
 
 static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
@@ -245,21 +379,18 @@ static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int l
 	priv->erased = false;
 	if (first != last)
 		return ERROR_FLASH_SECTOR_INVALID;
-	int ret = h417_preflight(bank, first);
+	if (!first || first != priv->allowed || first >= bank->num_sectors ||
+			(!priv->h417 && first >= CH582_CODE_SIZE / 4096))
+		return ERROR_FLASH_PROTECTED;
+	int ret = priv->h417 ? h417_preflight(bank, first) : wch_probe(bank);
 	if (ret != ERROR_OK)
 		return ret;
-
-	struct target *t = bank->target;
 	struct flash_sector *page = &bank->sectors[first];
 	page->is_erased = -1;
-	ret = h417_begin(t, H417_PER);
-	if (ret == ERROR_OK)
-		ret = target_write_u32(t, H417_ADDR, H417_CODE_BASE + page->offset);
-	if (ret == ERROR_OK)
-		ret = target_write_u32(t, H417_CTRL, H417_FLOCK | H417_PER | H417_START);
-	if (ret == ERROR_OK)
-		ret = h417_wait(t, true);
-	ret = h417_finish(t, ret);
+	if (priv->h417)
+		ret = h417_erase(bank->target, page);
+	else
+		ret = ch582_worker(bank, CH582_ERASE, page->offset, NULL, page->size, NULL);
 	if (ret == ERROR_OK)
 		ret = wch_compare(bank, NULL, page->offset, page->size);
 	if (ret == ERROR_OK) {
@@ -273,19 +404,22 @@ static int wch_write(struct flash_bank *bank, const uint8_t *data,
 		uint32_t offset, uint32_t count)
 {
 	struct wch_bank *priv = bank->driver_priv;
-	if (!priv->h417 || priv->allowed == UINT_MAX)
+	if (!priv->allowed || priv->allowed >= bank->num_sectors ||
+			(!priv->h417 && priv->allowed >= CH582_CODE_SIZE / 4096))
 		return ERROR_FLASH_PROTECTED;
 	if (!priv->erased)
 		return ERROR_FLASH_SECTOR_NOT_ERASED;
 	priv->erased = false;
-	if (!count || ((offset | count) & 1))
+	if (!count || ((offset | count) & (priv->h417 ? 1 : 3)))
 		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
 
 	struct flash_sector *page = &bank->sectors[priv->allowed];
 	uint32_t end = page->offset + page->size;
 	if (offset < page->offset || offset >= end || count > end - offset)
 		return ERROR_FLASH_DST_OUT_OF_BANK;
-	int ret = h417_preflight(bank, priv->allowed);
+	if (!priv->h417 && count > 256 - (offset & 255))
+		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
+	int ret = priv->h417 ? h417_preflight(bank, priv->allowed) : wch_probe(bank);
 	if (ret != ERROR_OK)
 		return ret;
 	ret = wch_compare(bank, NULL, page->offset, page->size);
@@ -294,6 +428,14 @@ static int wch_write(struct flash_bank *bank, const uint8_t *data,
 
 	struct target *t = bank->target;
 	page->is_erased = -1;
+	if (!priv->h417) {
+		ret = ch582_worker(bank, CH582_WRITE, offset, data, count, NULL);
+		if (ret == ERROR_OK)
+			ret = wch_compare(bank, data, offset, count);
+		if (ret == ERROR_OK)
+			page->is_erased = 0;
+		return ret;
+	}
 	ret = h417_begin(t, H417_PG);
 	for (uint32_t i = 0; ret == ERROR_OK && i < count; i += 2) {
 		ret = target_write_u16(t, H417_CODE_BASE + offset + i, le_to_h_u16(data + i));
@@ -314,7 +456,7 @@ static int wch_info(struct flash_bank *bank, struct command_invocation *cmd)
 	struct wch_bank *priv = bank->driver_priv;
 	command_print_sameline(cmd, "%s CodeFlash, %" PRIu32 " KiB",
 		priv->h417 ? "CH32H417" : "CH582M", bank->size / 1024);
-	if (priv->allowed == UINT_MAX || bank->sectors[0].size != 8192)
+	if (priv->allowed == UINT_MAX || (priv->h417 && bank->sectors[0].size != 8192))
 		command_print_sameline(cmd, ", read-only");
 	else
 		command_print_sameline(cmd, ", test sector %u only", priv->allowed);
@@ -323,8 +465,9 @@ static int wch_info(struct flash_bank *bank, struct command_invocation *cmd)
 
 const struct flash_driver wch_rv_flash = {
 	.name = "wch_rv",
-	.usage = "application flash, optional CH32H417 test sector",
+	.usage = "application flash, optional non-boot test sector",
 	.flash_bank_command = wch_bank_command,
+	.commands = wch_commands,
 	.probe = wch_probe,
 	.auto_probe = wch_probe,
 	.read = wch_read,
