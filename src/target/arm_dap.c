@@ -209,6 +209,7 @@ enum dap_cfg_param {
 	CFG_INSTANCE_ID,
 	CFG_ADIV6,
 	CFG_ADIV5,
+	CFG_SWITCH_THRU_DORMANT,
 };
 
 static const struct jim_nvp nvp_config_opts[] = {
@@ -220,6 +221,7 @@ static const struct jim_nvp nvp_config_opts[] = {
 	{ .name = "-instance-id",        .value = CFG_INSTANCE_ID },
 	{ .name = "-adiv6",              .value = CFG_ADIV6 },
 	{ .name = "-adiv5",              .value = CFG_ADIV5 },
+	{ .name = "-switch-thru-dormant", .value = CFG_SWITCH_THRU_DORMANT },
 	{ .name = NULL, .value = -1 }
 };
 
@@ -350,6 +352,15 @@ static int dap_configure(struct jim_getopt_info *goi, struct arm_dap_object *dap
 			dap->dap.multidrop_instance_id_valid = true;
 			break;
 		}
+		case CFG_SWITCH_THRU_DORMANT:
+			if (goi->is_configure) {
+				dap->dap.prefer_dormant = true;
+				dap->dap.switch_through_dormant = true;
+			} else {
+				Jim_SetResultString(goi->interp,
+						dap->dap.prefer_dormant ? "true" : "false", -1);
+			}
+			break;
 		case CFG_ADIV6:
 			if (!goi->is_configure) {
 				Jim_SetResultString(goi->interp,
@@ -635,7 +646,7 @@ static const struct command_registration dap_subcommand_handlers[] = {
 		.name = "create",
 		.mode = COMMAND_ANY,
 		.handler = handle_dap_create,
-		.usage = "name '-tap' name",
+		.usage = "name '-tap' name [-switch-thru-dormant]",
 		.help = "Creates a new DAP instance",
 	},
 	{

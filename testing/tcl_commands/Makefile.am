@@ -9,6 +9,10 @@ TESTS += \
 	test-target-smp-command.cfg
 endif
 
+if XDS110
+TESTS += test-cc27xx.cfg
+endif
+
 EXTRA_DIST = utils.tcl $(TESTS)
 
 TEST_EXTENSIONS = .cfg

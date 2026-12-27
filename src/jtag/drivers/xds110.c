@@ -166,6 +166,8 @@
 #define OCD_DAP_REQUEST  0x3a /* Handle block of DAP requests */
 #define OCD_SCAN_REQUEST 0x3b /* Handle block of JTAG scan requests */
 #define OCD_PATHMOVE     0x3c /* Handle PATHMOVE to navigate JTAG states */
+#define XDS_SET_PROPERTY 0x49
+#define XDS_PROPERTY_SWJ_DP_DEFAULT_MODE 0
 
 #define CMD_IR_SCAN      1
 #define CMD_DR_SCAN      2
@@ -217,6 +219,7 @@ struct xds110_info {
 	bool is_cmapi_connected;
 	bool is_cmapi_acquired;
 	bool is_swd_mode;
+	bool swj_dormant;
 	bool is_ap_dirty;
 	/* DAP register caches */
 	uint32_t select;
@@ -321,6 +324,7 @@ static bool usb_connect(void)
 	bool found = false;
 	uint32_t device = 0;
 	bool match = false;
+	int open_error = LIBUSB_SUCCESS;
 
 	/* Initialize libusb context */
 	result = libusb_init(&ctx);
@@ -338,7 +342,8 @@ static bool usb_connect(void)
 		/* Scan through list of devices for any XDS110s */
 		for (i = 0; i < count; i++) {
 			/* Check for device vid/pid match */
-			libusb_get_device_descriptor(list[i], &desc);
+			if (libusb_get_device_descriptor(list[i], &desc) != LIBUSB_SUCCESS)
+				continue;
 			match = false;
 			for (device = 0; device < ARRAY_SIZE(vids); device++) {
 				if (desc.idVendor == vids[device] &&
@@ -374,8 +379,12 @@ static bool usb_connect(void)
 					libusb_close(dev);
 					dev = NULL;
 				} else {
-					const char *err_msg = libusb_error_name(result);
-					LOG_ERROR("libusb_open(): %s", err_msg);
+					/* A concurrent server may own a different XDS110. We
+					 * cannot read that serial until the device is open. */
+					open_error = result;
+					LOG_DEBUG("XDS110: skipping candidate on bus %u address %u: %s",
+						libusb_get_bus_number(list[i]), libusb_get_device_address(list[i]),
+						libusb_error_name(result));
 				}
 			}
 		}
@@ -411,9 +420,14 @@ static bool usb_connect(void)
 
 		/* Claim the debug interface on the XDS110 */
 		result = libusb_claim_interface(dev, xds110.interface);
+		if (result != LIBUSB_SUCCESS)
+			LOG_ERROR("XDS110: cannot claim debug interface: %s", libusb_error_name(result));
 	} else {
-		/* Couldn't find an XDS110, flag the error */
-		result = -1;
+		if (open_error != LIBUSB_SUCCESS)
+			LOG_ERROR("XDS110: could not open candidate: %s", libusb_error_name(open_error));
+		if (adapter_get_required_serial())
+			LOG_ERROR("XDS110: serial %s unavailable", adapter_get_required_serial());
+		result = LIBUSB_ERROR_NO_DEVICE;
 	}
 
 	/* On an error, clean up what we can */
@@ -1023,6 +1037,16 @@ static int xds110_swd_init(void)
 	return ERROR_OK;
 }
 
+/* TI XDS110 firmware handles the two dormant switch sequences as one
+ * SWD connect operation. Select the SWJ-DP default mode before connecting. */
+static bool xds110_set_swj_mode(bool dormant)
+{
+	xds110.write_payload[0] = XDS_SET_PROPERTY;
+	xds110_set_u32(&xds110.write_payload[XDS_OUT_LEN], XDS_PROPERTY_SWJ_DP_DEFAULT_MODE);
+	xds110_set_u32(&xds110.write_payload[XDS_OUT_LEN + 4], dormant ? 1 : 0);
+	return xds_execute(XDS_OUT_LEN + 8, XDS_IN_LEN, DEFAULT_ATTEMPTS, DEFAULT_TIMEOUT);
+}
+
 static int xds110_swd_switch_seq(enum swd_special_seq seq)
 {
 	uint32_t idcode;
@@ -1032,12 +1056,24 @@ static int xds110_swd_switch_seq(enum swd_special_seq seq)
 	case LINE_RESET:
 		LOG_ERROR("Sequence SWD line reset (%d) not supported", seq);
 		return ERROR_NOT_IMPLEMENTED;
+	case JTAG_TO_DORMANT:
+		/* The following DORMANT_TO_SWD issues the combined transition. */
+		return ERROR_OK;
+	case DORMANT_TO_JTAG:
+		return cjtag_connect(MODE_JTAG) ? ERROR_OK : ERROR_FAIL;
+	case DORMANT_TO_SWD:
 	case JTAG_TO_SWD:
-		LOG_DEBUG("JTAG-to-SWD");
+		LOG_DEBUG("%s-to-SWD", seq == DORMANT_TO_SWD ? "DORMANT" : "JTAG");
 		xds110.is_swd_mode = false;
 		xds110.is_cmapi_connected = false;
 		xds110.is_cmapi_acquired = false;
-		/* Run sequence to put target in SWD mode */
+		/* Leave legacy direct-SWD sessions independent of SET_PROPERTY.
+		 * Re-apply dormant mode after reset, and restore JTAG on fallback. */
+		if (seq == DORMANT_TO_SWD || xds110.swj_dormant) {
+			if (!xds110_set_swj_mode(seq == DORMANT_TO_SWD))
+				return ERROR_FAIL;
+			xds110.swj_dormant = seq == DORMANT_TO_SWD;
+		}
 		success = swd_connect();
 		/* Re-initialize CMAPI API for DAP access */
 		if (success) {
@@ -1046,17 +1082,19 @@ static int xds110_swd_switch_seq(enum swd_special_seq seq)
 			if (success) {
 				xds110.is_cmapi_connected = true;
 				success = cmapi_acquire();
+				xds110.is_cmapi_acquired = success;
 			}
 		}
 		break;
+	case SWD_TO_DORMANT:
 	case SWD_TO_JTAG:
-		LOG_DEBUG("SWD-to-JTAG");
+		LOG_DEBUG("SWD-to-%s", seq == SWD_TO_DORMANT ? "DORMANT" : "JTAG");
 		xds110.is_swd_mode = false;
 		xds110.is_cmapi_connected = false;
 		xds110.is_cmapi_acquired = false;
 		/* Run sequence to put target in JTAG mode */
 		success = swd_disconnect();
-		if (success) {
+		if (success && seq == SWD_TO_JTAG) {
 			/* Re-initialize JTAG interface */
 			success = cjtag_connect(MODE_JTAG);
 		}
@@ -1346,6 +1384,11 @@ static int xds110_quit(void)
 			/* Switch out of cJTAG mode */
 			(void)cjtag_disconnect();
 		}
+		if (xds110.swj_dormant) {
+			if (!xds110_set_swj_mode(false))
+				LOG_WARNING("XDS110: could not restore the default SWJ-DP mode");
+			xds110.swj_dormant = false;
+		}
 		/* Tell firmware we're disconnecting */
 		(void)xds_disconnect();
 		xds110.is_connected = false;
@@ -1417,21 +1460,8 @@ static int xds110_init(void)
 		}
 	}
 
-	if (success && xds110.is_swd_mode) {
-		uint32_t idcode;
-
-		/* Connect to CMAPI interface in XDS110 */
-		success = cmapi_connect(&idcode);
-
-		/* Acquire exclusive access to CMAPI interface */
-		if (success) {
-			xds110.is_cmapi_connected = true;
-			success = cmapi_acquire();
-			if (success)
-				xds110.is_cmapi_acquired = true;
-		}
-	}
-
+	/* Acquire CMAPI in xds110_swd_switch_seq after the DAP has selected
+	 * its entry sequence. A dormant target cannot be queried earlier. */
 	if (!success)
 		xds110_quit();
 
