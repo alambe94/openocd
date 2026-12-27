@@ -103,7 +103,7 @@ struct reply worker(uint32_t op, uint32_t offset, uint32_t len, const uint32_t *
 		return (struct reply){0, ~crc};
 	}
 
-	if (op > 4 || (op >= 2 && (offset < 4096 || offset >= CODE_LIMIT)))
+	if (op > 4 || (op >= 2 && offset >= CODE_LIMIT))
 		return result;
 	if ((op == 2 || op == 4) && ((offset & 4095) || len != 4096))
 		return result;

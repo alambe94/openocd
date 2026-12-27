@@ -14,6 +14,8 @@
 static struct target cpu = {.state = TARGET_HALTED};
 static struct target second = {.state = TARGET_HALTED, .coreid = 1};
 static uint8_t flash[8192];
+static uint32_t ch582_base;
+static unsigned int erased_at[2], erased_count;
 static uint32_t mock_status, control, mock_mask, mock_cfg, mock_address, writes, keys;
 static bool serial_matches, corrupt, timeout, drop_eop, fail_data;
 static int64_t ticks;
@@ -124,8 +126,9 @@ static int physical_read(struct flash_bank *bank, uint8_t *data, uint32_t off, u
 {
 	dmi_bytes += n;
 	if (!bank->base) {
-		assert(off >= CH582_CODE_SIZE - 4096 && off < CH582_CODE_SIZE && n <= CH582_CODE_SIZE - off);
-		memcpy(data, flash + (off - (CH582_CODE_SIZE - 4096)), n);
+		assert(off >= ch582_base && off < CH582_CODE_SIZE && n <= CH582_CODE_SIZE - off);
+		assert(off - ch582_base <= sizeof(flash) - n);
+		memcpy(data, flash + (off - ch582_base), n);
 		return ERROR_OK;
 	}
 	assert(bank->base == H417_CODE_BASE && off >= LAST && n <= bank->size - off);
@@ -238,22 +241,26 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 		buf_set_u32(params[1].value, 0, 32, 0x12345678);
 		return ERROR_OK;
 	}
-	assert(offset >= CH582_LAST && offset < CH582_CODE_SIZE);
+	assert(offset >= ch582_base && offset < CH582_CODE_SIZE);
+	offset -= ch582_base;
+	assert(offset < sizeof(flash) && length <= sizeof(flash) - offset);
 	assert(length <= CH582_CODE_SIZE - offset);
 	if (op == CH582_BLANK) {
 		scan_count++;
-		assert(offset == CH582_LAST && length == 4096);
+		assert(!(offset % 4096) && length == 4096);
 		for (size_t i = 0; i < length; i += 4) {
-			if (le_to_h_u32(flash + i) != 0xf3f9bda9)
+			if (le_to_h_u32(flash + offset + i) != 0xf3f9bda9)
 				buf_set_u32(params[0].value, 0, 32, 3);
 		}
 		return ERROR_OK;
 	}
 	writes++;
 	if (op == CH582_ERASE) {
-		assert(offset == CH582_LAST && length == 4096);
+		if (erased_count < 2)
+			erased_at[erased_count++] = offset;
+		assert(!(offset % 4096) && length == 4096);
 		for (size_t i = 0; i < length; i += 4)
-			h_u32_to_le(flash + i, 0xf3f9bda9);
+			h_u32_to_le(flash + offset + i, 0xf3f9bda9);
 		if (corrupt_middle)
 			flash[2048] ^= 1;
 	} else {
@@ -263,17 +270,18 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 			buf_set_u32(params[0].value, 0, 32, 1);
 			return ERROR_OK;
 		}
-		memcpy(flash + (offset - CH582_LAST), ram + CH582_BUFFER, length);
+		memcpy(flash + (offset), ram + CH582_BUFFER, length);
 		if (page_calls == drop_after)
 			serial_matches = false;
 	}
 	if (corrupt)
-		flash[offset - CH582_LAST] ^= 1;
+		flash[offset] ^= 1;
 	return ERROR_OK;
 }
 
 static void check_ch582(void)
 {
+	ch582_base = CH582_LAST;
 	struct wch_bank priv = {.allowed = 111};
 	struct flash_bank b = {.driver_priv = &priv, .target = &cpu, .size = CH582_CODE_SIZE};
 	uint8_t original[sizeof(ram)];
@@ -377,6 +385,36 @@ static void check_ch582(void)
 	assert(wch_write(&b, data, CH582_CODE_SIZE - 256, sizeof(data)) == ERROR_OK);
 	assert(!memcmp(flash + 4096 - 256, data, 256));
 	assert(wch_write(&b, data, CH582_LAST, 4) == ERROR_FLASH_SECTOR_NOT_ERASED);
+	assert(!memcmp(original, ram, sizeof(ram)));
+	/* The explicit application profile can span two sectors. Keep the
+	 * boot sector intact on failure in the higher-address sector. */
+	ch582_base = 0;
+	priv.allowed = UINT_MAX;
+	assert(wch_erase(&b, 0, 1) != ERROR_OK);
+	priv.application = true;
+	erased_count = 0;
+	assert(wch_erase(&b, 0, 112) != ERROR_OK && !erased_count);
+	assert(wch_erase(&b, 1, 0) != ERROR_OK && !erased_count);
+	assert(wch_erase(&b, 0, 1) == ERROR_OK && erased_count == 2);
+	assert(erased_at[0] == 4096 && erased_at[1] == 0);
+	assert(wch_write(&b, data, 8192, 4) == ERROR_FLASH_DST_OUT_OF_BANK);
+	assert(wch_write(&b, data, 0, 4) == ERROR_FLASH_SECTOR_NOT_ERASED);
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	assert(wch_write(&b, data, 0, UINT32_MAX - 3) == ERROR_FLASH_DST_OUT_OF_BANK);
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	page_calls = 0;
+	fail_page = 1;
+	assert(wch_write(&b, data, 4092, 8) == ERROR_FLASH_OPERATION_FAILED);
+	assert(page_calls == 1 && le_to_h_u32(flash + 4092) == 0xf3f9bda9);
+	fail_page = 0;
+	assert(wch_write(&b, data, 4092, 8) == ERROR_FLASH_SECTOR_NOT_ERASED);
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	assert(wch_write(&b, data, 4092, 8) == ERROR_OK && !memcmp(flash + 4092, data, 8));
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	uint8_t two[8192];
+	for (unsigned int j = 0; j < sizeof(two); j++)
+		two[j] = j * 5 + j / 4096;
+	assert(wch_write(&b, two, 0, sizeof(two)) == ERROR_OK && !memcmp(two, flash, sizeof(two)));
 	assert(!memcmp(original, ram, sizeof(ram)));
 	free(b.sectors);
 }
@@ -501,6 +539,14 @@ int main(void)
 	for (unsigned int i = 0; i < sizeof(hram); i++)
 		assert(hram[i] == 0x73);
 	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	priv.application = true;
+	priv.allowed = UINT_MAX;
+	assert(wch_erase(&b, 119, 120) != ERROR_OK);
+	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	assert(wch_write(&b, pattern, LAST, sizeof(pattern)) == ERROR_OK);
+	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	priv.application = false;
+	priv.allowed = 119;
 	damage_restore = true;
 	assert(wch_write(&b, pattern, LAST, 2048) == ERROR_FLASH_OPERATION_FAILED && control == LOCKED);
 	damage_restore = false;

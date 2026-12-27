@@ -15,7 +15,7 @@ stop:
 scan:
 	bne a0, a3, stop
 	bnez a1, stop
-	li t0, 0x08002000
+	li t0, 0x08000000
 	bltu a0, t0, stop
 	li t0, 0x080f0000
 	bgeu a0, t0, stop

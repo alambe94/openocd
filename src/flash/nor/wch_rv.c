@@ -37,8 +37,17 @@
 struct wch_bank {
 	bool h417;
 	unsigned int allowed;
+	bool application;
 	bool erased;
+	unsigned int first_erased;
+	unsigned int last_erased;
 };
+
+static bool wch_permitted(const struct wch_bank *priv, unsigned int sector)
+{
+	return sector < (priv->h417 ? H417_PAGE_COUNT : CH582_CODE_SIZE / 4096) &&
+		(priv->application || (sector && priv->allowed == sector));
+}
 
 FLASH_BANK_COMMAND_HANDLER(wch_bank_command)
 {
@@ -56,7 +65,8 @@ FLASH_BANK_COMMAND_HANDLER(wch_bank_command)
 			bank->base || bank->size != CH582_CODE_SIZE) {
 		return ERROR_FLASH_BANK_INVALID;
 	}
-	if (CMD_ARGC == 7) {
+	bool application = CMD_ARGC == 7 && !strcmp(CMD_ARGV[6], "ERASE_AND_PROGRAM");
+	if (CMD_ARGC == 7 && !application) {
 		COMMAND_PARSE_NUMBER(uint, CMD_ARGV[6], sector);
 		if (!sector || sector >= (h417 ? H417_PAGE_COUNT : CH582_CODE_SIZE / 4096))
 			return ERROR_FLASH_SECTOR_INVALID;
@@ -65,6 +75,7 @@ FLASH_BANK_COMMAND_HANDLER(wch_bank_command)
 	struct wch_bank *priv = calloc(1, sizeof(*priv));
 	if (!priv)
 		return ERROR_FAIL;
+	priv->application = application;
 	priv->allowed = sector;
 	priv->h417 = h417;
 	bank->driver_priv = priv;
@@ -179,7 +190,7 @@ static int h417_preflight(struct flash_bank *bank, unsigned int sector)
 {
 	struct wch_bank *priv = bank->driver_priv;
 	struct target *t = bank->target;
-	if (!priv->h417 || priv->allowed != sector || sector >= H417_PAGE_COUNT) {
+	if (!priv->h417 || !wch_permitted(priv, sector)) {
 		LOG_ERROR("Flash bank is read-only or sector is outside the selected test sector");
 		return ERROR_FLASH_PROTECTED;
 	}
@@ -344,12 +355,12 @@ static int ch582_worker(struct flash_bank *bank, unsigned int op,
 	}
 	struct target *t = bank->target;
 	struct wch_bank *priv = bank->driver_priv;
-	if (priv->h417 || !priv->allowed || priv->allowed >= CH582_CODE_SIZE / CH582_SECTOR ||
+	if (priv->h417 || (!priv->application && !wch_permitted(priv, priv->allowed)) ||
 			op > CH582_WRITE || !wchlink_flash_ready(0x82000000, true))
 		return ERROR_FLASH_PROTECTED;
 	if (target_poll(t) != ERROR_OK || t->state != TARGET_HALTED)
 		return ERROR_TARGET_NOT_HALTED;
-	if (op >= CH582_ERASE && (offset / CH582_SECTOR != priv->allowed ||
+	if (op >= CH582_ERASE && (!wch_permitted(priv, offset / CH582_SECTOR) ||
 			length > CH582_SECTOR - offset % CH582_SECTOR))
 		return ERROR_FLASH_DST_OUT_OF_BANK;
 	if (op == CH582_WRITE && (!data || !length || ((offset | length) & 3)))
@@ -473,19 +484,13 @@ static int wch_blank_edges(struct flash_bank *bank, const struct flash_sector *p
 	return ret;
 }
 
-static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
+static int wch_erase_one(struct flash_bank *bank, unsigned int sector)
 {
 	struct wch_bank *priv = bank->driver_priv;
-	priv->erased = false;
-	if (first != last)
-		return ERROR_FLASH_SECTOR_INVALID;
-	if (!first || first != priv->allowed || first >= bank->num_sectors ||
-			(!priv->h417 && first >= CH582_CODE_SIZE / 4096))
-		return ERROR_FLASH_PROTECTED;
-	int ret = priv->h417 ? h417_preflight(bank, first) : wch_probe(bank);
+	int ret = priv->h417 ? h417_preflight(bank, sector) : wch_probe(bank);
 	if (ret != ERROR_OK)
 		return ret;
-	struct flash_sector *page = &bank->sectors[first];
+	struct flash_sector *page = &bank->sectors[sector];
 	page->is_erased = -1;
 	if (priv->h417) {
 		ret = h417_erase(bank->target, page);
@@ -496,11 +501,33 @@ static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int l
 	}
 	if (ret == ERROR_OK)
 		ret = wch_blank_edges(bank, page);
-	if (ret == ERROR_OK) {
+	if (ret == ERROR_OK)
 		page->is_erased = 1;
-		priv->erased = true;
-	}
 	return ret;
+}
+
+/* Only a fully verified, contiguous erase authorizes one write attempt.
+ * Leave sector zero until the end of each range operation. */
+static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int last)
+{
+	struct wch_bank *priv = bank->driver_priv;
+	priv->erased = false;
+	if (first > last || (first != last && !priv->application))
+		return ERROR_FLASH_SECTOR_INVALID;
+	if (last >= bank->num_sectors || !wch_permitted(priv, first) || !wch_permitted(priv, last))
+		return ERROR_FLASH_PROTECTED;
+	for (unsigned int i = last + 1; i > first; i--) {
+		int ret = wch_erase_one(bank, i - 1);
+		if (ret != ERROR_OK) {
+			LOG_ERROR("Stopped erasing application sector %u", i - 1);
+			return ret;
+		}
+		keep_alive();
+	}
+	priv->first_erased = first;
+	priv->last_erased = last;
+	priv->erased = true;
+	return ERROR_OK;
 }
 
 /* Stack-free code on hart 0, followed by a 2 KiB staging area. */
@@ -541,7 +568,6 @@ static int h417_blank(struct flash_bank *bank, const struct flash_sector *page)
 	static const uint8_t scan[] = {
 #include "../../../contrib/loaders/flash/ch32h417/blank.inc"
 	};
-	struct wch_bank *priv = bank->driver_priv;
 	struct target *t = bank->target;
 	uint8_t original[sizeof(scan)], check[sizeof(scan)];
 	int ret = target_read_buffer(t, H417_RAM, sizeof(scan), original);
@@ -549,7 +575,7 @@ static int h417_blank(struct flash_bank *bank, const struct flash_sector *page)
 		return ret;
 	ret = wch_stage(t, H417_RAM, scan, sizeof(scan), check);
 	if (ret == ERROR_OK)
-		ret = h417_preflight(bank, priv->allowed);
+		ret = h417_preflight(bank, page->offset / 8192);
 	if (ret == ERROR_OK) {
 		uint32_t address = H417_CODE_BASE + page->offset;
 		ret = h417_run(t, address, 0, address);
@@ -568,8 +594,7 @@ static int h417_program(struct flash_bank *bank, const uint8_t *data,
 #include "../../../contrib/loaders/flash/ch32h417/program.inc"
 	};
 	struct target *t = bank->target;
-	struct wch_bank *priv = bank->driver_priv;
-	const struct flash_sector *page = &bank->sectors[priv->allowed];
+	const struct flash_sector *page = &bank->sectors[offset / 8192];
 	uint8_t original[H417_BUFFER + H417_CHUNK], check[sizeof(original)];
 	uint32_t span = H417_BUFFER + MIN(count, H417_CHUNK);
 	if (sizeof(code) > H417_BUFFER)
@@ -591,7 +616,7 @@ static int h417_program(struct flash_bank *bank, const uint8_t *data,
 		}
 		/* Recheck the serial, both harts and protections after staging.
 		 * Never replay a failed program command. */
-		ret = h417_preflight(bank, priv->allowed);
+		ret = h417_preflight(bank, page->offset / 8192);
 		if (ret != ERROR_OK)
 			break;
 		ret = h417_begin(t, H417_PG);
@@ -606,30 +631,18 @@ static int h417_program(struct flash_bank *bank, const uint8_t *data,
 	return ret;
 }
 
-static int wch_write(struct flash_bank *bank, const uint8_t *data,
-		uint32_t offset, uint32_t count)
+static int wch_write_one(struct flash_bank *bank, const uint8_t *data,
+		uint32_t offset, uint32_t count, unsigned int sector)
 {
 	struct wch_bank *priv = bank->driver_priv;
-	if (!priv->allowed || priv->allowed >= bank->num_sectors ||
-			(!priv->h417 && priv->allowed >= CH582_CODE_SIZE / 4096))
-		return ERROR_FLASH_PROTECTED;
-	if (!priv->erased)
-		return ERROR_FLASH_SECTOR_NOT_ERASED;
-	priv->erased = false;
-	if (!count || ((offset | count) & (priv->h417 ? 1 : 3)))
-		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
-
-	struct flash_sector *page = &bank->sectors[priv->allowed];
-	uint32_t end = page->offset + page->size;
-	if (offset < page->offset || offset >= end || count > end - offset)
-		return ERROR_FLASH_DST_OUT_OF_BANK;
-	int ret = priv->h417 ? h417_preflight(bank, priv->allowed) : wch_probe(bank);
+	struct flash_sector *page = &bank->sectors[sector];
+	int ret = priv->h417 ? h417_preflight(bank, sector) : wch_probe(bank);
 	if (priv->h417 && ret == ERROR_OK) {
 		ret = h417_blank(bank, page);
 		if (ret == ERROR_OK)
 			ret = wch_blank_edges(bank, page);
 		if (ret == ERROR_OK && count < 128)
-			ret = h417_preflight(bank, priv->allowed);
+			ret = h417_preflight(bank, page->offset / 8192);
 	}
 	if (ret != ERROR_OK)
 		return ret;
@@ -658,13 +671,48 @@ static int wch_write(struct flash_bank *bank, const uint8_t *data,
 	return ret;
 }
 
+static int wch_write(struct flash_bank *bank, const uint8_t *data,
+		uint32_t offset, uint32_t count)
+{
+	struct wch_bank *priv = bank->driver_priv;
+	bool erased = priv->erased;
+	priv->erased = false;
+	if (!priv->application && !wch_permitted(priv, priv->allowed))
+		return ERROR_FLASH_PROTECTED;
+	if (!erased)
+		return ERROR_FLASH_SECTOR_NOT_ERASED;
+	if (!data || !count || ((offset | count) & (priv->h417 ? 1 : 3)))
+		return ERROR_FLASH_DST_BREAKS_ALIGNMENT;
+	if (offset >= bank->size || count > bank->size - offset)
+		return ERROR_FLASH_DST_OUT_OF_BANK;
+	uint32_t size = bank->sectors[0].size;
+	unsigned int first = offset / size;
+	unsigned int last = (offset + count - 1) / size;
+	if (first < priv->first_erased || last > priv->last_erased || last >= bank->num_sectors ||
+			!wch_permitted(priv, first) || !wch_permitted(priv, last))
+		return ERROR_FLASH_DST_OUT_OF_BANK;
+	for (unsigned int i = last + 1; i > first; i--) {
+		uint32_t start = MAX(offset, bank->sectors[i - 1].offset);
+		uint32_t end = MIN(offset + count, i * size);
+		int ret = wch_write_one(bank, data + (start - offset), start, end - start, i - 1);
+		if (ret != ERROR_OK) {
+			LOG_ERROR("Stopped programming application sector %u", i - 1);
+			return ret;
+		}
+		keep_alive();
+	}
+	return ERROR_OK;
+}
+
 static int wch_info(struct flash_bank *bank, struct command_invocation *cmd)
 {
 	struct wch_bank *priv = bank->driver_priv;
 	command_print_sameline(cmd, "%s CodeFlash, %" PRIu32 " KiB",
 		priv->h417 ? "CH32H417" : "CH582M", bank->size / 1024);
-	if (priv->allowed == UINT_MAX || (priv->h417 && bank->sectors[0].size != 8192))
+	if ((!priv->application && priv->allowed == UINT_MAX) || (priv->h417 && bank->sectors[0].size != 8192))
 		command_print_sameline(cmd, ", read-only");
+	else if (priv->application)
+		command_print_sameline(cmd, ", application including boot sector");
 	else
 		command_print_sameline(cmd, ", test sector %u only", priv->allowed);
 	return ERROR_OK;
@@ -672,7 +720,7 @@ static int wch_info(struct flash_bank *bank, struct command_invocation *cmd)
 
 const struct flash_driver wch_rv_flash = {
 	.name = "wch_rv",
-	.usage = "application flash, optional non-boot test sector",
+	.usage = "application flash [non-boot sector | ERASE_AND_PROGRAM]",
 	.flash_bank_command = wch_bank_command,
 	.commands = wch_commands,
 	.probe = wch_probe,

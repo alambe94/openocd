@@ -14,7 +14,7 @@ stop:
 	j stop
 	.option pop
 program:
-	li t0, 0x08002000
+	li t0, 0x08000000
 	bltu a3, t0, fail
 	li t0, 0x080f0000
 	bgeu a3, t0, fail
