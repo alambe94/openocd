@@ -3,8 +3,8 @@
 //
 // CC27xx debug support, adapted from TI OpenOCD ti-v1.5.0.75
 // (cc27xx.c, cc_lpf3_base.c and cc_lpf3_flash.c). The bank map uses
-// CFG-AP only. Use the ROM command port for reset and single-sector
-// MAIN programming. No erase, configuration writes or provisioning.
+// CFG-AP only. Use the ROM command port for reset and MAIN programming.
+// Erase one explicitly requested application sector through the ROM API.
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -15,6 +15,9 @@
 #include <helper/crc32.h>
 #include <target/arm_adi_v5.h>
 #include <target/cortex_m.h>
+#include <target/algorithm.h>
+#include <target/armv7m.h>
+#include <target/image.h>
 
 #define CC27XX_MAIN 0x00000000
 #define CC27XX_CCFG 0x4e020000
@@ -286,6 +289,7 @@ static int cc27xx_write(struct flash_bank *bank, const uint8_t *data,
 	int ret = cc27xx_check_blank(bank, offset);
 	if (ret != ERROR_OK)
 		return ret;
+	bank->sectors[offset / MAIN_SECTOR_SIZE].is_erased = -1;
 	const uint32_t args[] = {FLASH_API_KEY, offset};
 	ret = cc27xx_main_command(bank, PROG_MAIN, args, ARRAY_SIZE(args), data);
 	if (ret != ERROR_OK)
@@ -293,6 +297,314 @@ static int cc27xx_write(struct flash_bank *bank, const uint8_t *data,
 	uint32_t crc = ~crc32_le(CRC32_POLY_LE, UINT32_MAX, data, count);
 	const uint32_t verify[] = {offset, count, crc};
 	return cc27xx_main_command(bank, VERIFY_MAIN, verify, ARRAY_SIZE(verify), NULL);
+}
+
+#define CC27XX_ROM_ERASE_SLOT 0x0f000058
+#define CC27XX_VIMS_WEPRA 0x40024410
+#define CC27XX_VIMS_WEPRB0 0x40024414
+#define CC27XX_VIMS_WEPRB1 0x40024418
+#define CC27XX_VIMS_CCHCTL 0x40024424
+#define CC27XX_WORK_SIZE 4096
+#define CC27XX_SRAM 0x20000000
+#define CC27XX_SRAM_END 0x20028800
+
+static const uint8_t erase_code[] = {
+#include "../../../contrib/loaders/flash/cc27xx/erase.inc"
+};
+
+/* A clear bit in VIMS denies writes. The first 32 sectors each have a
+ * dedicated bit. Subsequent sectors are grouped in sets of eight. */
+static int cc27xx_write_allowed(struct target *target, unsigned int sector)
+{
+	uint32_t address, flags;
+	unsigned int bit;
+	if (sector < 32) {
+		address = CC27XX_VIMS_WEPRA;
+		bit = sector;
+	} else {
+		address = sector < 256 ? CC27XX_VIMS_WEPRB0 : CC27XX_VIMS_WEPRB1;
+		bit = sector / 8 % 32;
+	}
+	int ret = target_read_u32(target, address, &flags);
+	if (ret != ERROR_OK)
+		return ret;
+	if (!(flags & BIT(bit))) {
+		LOG_ERROR("CC2745R10 sector %u is write protected", sector);
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	return ERROR_OK;
+}
+
+static int cc27xx_run_erase(struct target *target, struct working_area *area,
+		uint32_t entry, uint32_t offset)
+{
+	uint8_t readback[sizeof(erase_code)];
+	int ret = target_write_buffer(target, area->address, sizeof(erase_code), erase_code);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = target_read_buffer(target, area->address, sizeof(readback), readback);
+	if (ret != ERROR_OK)
+		return ret;
+	if (memcmp(readback, erase_code, sizeof(readback)))
+		return ERROR_FLASH_OPERATION_FAILED;
+
+	struct armv7m_algorithm algo = {
+		.common_magic = ARMV7M_COMMON_MAGIC,
+		.core_mode = ARM_MODE_THREAD,
+	};
+	const char *const names[] = { "r0", "r1", "r2", "r3", "r4" };
+	const uint32_t args[] = { FLASH_API_KEY, offset, entry,
+		(uint32_t)area->address + CC27XX_WORK_SIZE, CC27XX_VIMS_CCHCTL };
+	struct reg_param regs[ARRAY_SIZE(args)];
+	for (unsigned int i = 0; i < ARRAY_SIZE(regs); i++) {
+		init_reg_param(&regs[i], names[i], 32, i ? PARAM_OUT : PARAM_IN_OUT);
+		buf_set_u32(regs[i].value, 0, 32, args[i]);
+	}
+	ret = target_run_algorithm(target, 0, NULL, ARRAY_SIZE(regs), regs, area->address,
+			area->address + sizeof(erase_code) - 2, 5000, &algo);
+	uint32_t status = buf_get_u32(regs[0].value, 0, 32);
+	for (unsigned int i = 0; i < ARRAY_SIZE(regs); i++)
+		destroy_reg_param(&regs[i]);
+	if (ret != ERROR_OK) {
+		LOG_ERROR("CC2745R10 erase interrupted. Reset and read back before continuing");
+		return ret;
+	}
+	if (status) {
+		LOG_ERROR("CC2745R10 ROM erase returned 0x%08" PRIx32, status);
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	return ERROR_OK;
+}
+
+static int cc27xx_erase_sector(struct flash_bank *bank, unsigned int sector)
+{
+	struct target *target = bank->target;
+	struct cc27xx_bank *priv = bank->driver_priv;
+	if (bank->base != CC27XX_MAIN || !priv->part || priv->part->part_id != CC2745R10_PART ||
+			sector >= MAIN_PROGRAM_END / MAIN_SECTOR_SIZE)
+		return ERROR_FLASH_OPER_UNSUPPORTED;
+	if (target->state != TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+	uint32_t status;
+	int ret = cc27xx_boot_status(bank, &status);
+	if (ret != ERROR_OK)
+		return ret;
+	if (status != BOOT_LOADER_WAIT && status != BOOT_APP_WAIT) {
+		LOG_ERROR("CC2745R10 erase requires reset halt at the ROM debug wait");
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	ret = cc27xx_write_allowed(target, sector);
+	if (ret != ERROR_OK)
+		return ret;
+	uint32_t entry;
+	ret = target_read_u32(target, CC27XX_ROM_ERASE_SLOT, &entry);
+	if (ret != ERROR_OK)
+		return ret;
+	if (!(entry & 1) || entry < 0x0f000001 || entry >= 0x0f100000) {
+		LOG_ERROR("Invalid CC2745R10 ROM erase entry");
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+
+	if (!target->backup_working_area)
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	struct working_area *area;
+	ret = target_alloc_working_area(target, CC27XX_WORK_SIZE, &area);
+	if (ret != ERROR_OK)
+		return ret;
+	uint32_t offset = sector * MAIN_SECTOR_SIZE;
+	bank->sectors[sector].is_erased = -1;
+	if ((area->address & 7) || area->address < CC27XX_SRAM ||
+			area->address > CC27XX_SRAM_END - CC27XX_WORK_SIZE)
+		ret = ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+	else
+		ret = cc27xx_run_erase(target, area, entry, offset);
+	int cleanup = target_free_working_area(target, area);
+	if (ret != ERROR_OK)
+		return ret;
+	if (cleanup != ERROR_OK)
+		return cleanup;
+	uint8_t bytes[MAIN_SECTOR_SIZE];
+	ret = target_read_buffer(target, offset, sizeof(bytes), bytes);
+	if (ret != ERROR_OK)
+		return ret;
+	for (size_t i = 0; i < sizeof(bytes); i++) {
+		if (bytes[i] != 0xff)
+			return ERROR_FLASH_OPERATION_FAILED;
+	}
+	bank->sectors[sector].is_erased = 1;
+	return ERROR_OK;
+}
+
+/* Keep the generic auto-erase path disabled. A multi-bank image must never
+ * erase a boot sector before the application ranges have been validated. */
+COMMAND_HANDLER(cc27xx_erase_command)
+{
+	if (CMD_ARGC != 2)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	struct flash_bank *bank;
+	int ret = CALL_COMMAND_HANDLER(flash_command_get_bank, 0, &bank);
+	if (ret != ERROR_OK)
+		return ret;
+	if (bank->driver != &cc27xx_flash || bank->target != get_current_target(CMD_CTX))
+		return ERROR_FLASH_BANK_INVALID;
+	unsigned int sector;
+	COMMAND_PARSE_NUMBER(uint, CMD_ARGV[1], sector);
+	ret = cc27xx_erase_sector(bank, sector);
+	if (ret == ERROR_OK)
+		command_print(CMD, "CC2745R10 MAIN sector %u erased and verified", sector);
+	return ret;
+}
+
+/* Stage file-backed load segments at their physical addresses. Never stream
+ * partial ELF sections into flash. Data initializers may have a RAM VMA. */
+struct cc27xx_image {
+	uint8_t bytes[MAIN_PROGRAM_END];
+	bool used[MAIN_PROGRAM_END / MAIN_SECTOR_SIZE];
+	unsigned int count;
+};
+
+static bool cc27xx_in_code(const struct image *image, uint32_t entry)
+{
+	if (!(entry & 1) || entry >= MAIN_PROGRAM_END)
+		return false;
+	uint32_t pc = entry & ~1U;
+	for (unsigned int i = 0; i < image->num_sections; i++) {
+		const struct imagesection *s = &image->sections[i];
+		const Elf32_Phdr *ph = s->private;
+		if ((s->flags & 1) && pc >= s->base_address && pc + 2 <= s->base_address + s->size &&
+				le_to_h_u32((const uint8_t *)&ph->p_vaddr) == s->base_address)
+			return true;
+	}
+	return false;
+}
+
+static int cc27xx_stage_segment(struct image *image, unsigned int index, struct cc27xx_image *plan)
+{
+	const struct imagesection *s = &image->sections[index];
+	const Elf32_Phdr *ph = s->private;
+	uint32_t phys = le_to_h_u32((const uint8_t *)&ph->p_paddr);
+	uint32_t vma = le_to_h_u32((const uint8_t *)&ph->p_vaddr);
+	uint32_t mem = le_to_h_u32((const uint8_t *)&ph->p_memsz);
+	if (!s->size || phys != s->base_address || phys >= MAIN_PROGRAM_END ||
+			s->size > MAIN_PROGRAM_END - phys || s->size > mem)
+		return ERROR_IMAGE_FORMAT_ERROR;
+	bool in_flash = vma == phys && mem <= MAIN_PROGRAM_END - phys;
+	bool in_ram = vma >= CC27XX_SRAM && vma < CC27XX_SRAM_END && mem <= CC27XX_SRAM_END - vma;
+	if (!in_flash && !in_ram)
+		return ERROR_IMAGE_FORMAT_ERROR;
+
+	for (unsigned int i = 0; i < index; i++) {
+		const struct imagesection *prev = &image->sections[i];
+		if (phys < prev->base_address + prev->size && prev->base_address < phys + s->size)
+			return ERROR_IMAGE_FORMAT_ERROR;
+	}
+	/* The generic ELF reader reports the requested length on a short
+	 * read. Require the file to supply every byte before any ROM command. */
+	const struct image_elf *elf = image->type_private;
+	uint32_t off = le_to_h_u32((const uint8_t *)&ph->p_offset);
+	size_t actual;
+	int ret = fileio_seek(elf->fileio, off);
+	if (ret != ERROR_OK)
+		return ret;
+	ret = fileio_read(elf->fileio, s->size, plan->bytes + phys, &actual);
+	if (ret != ERROR_OK)
+		return ret;
+	if (actual != s->size)
+		return ERROR_IMAGE_FORMAT_ERROR;
+	for (unsigned int n = phys / MAIN_SECTOR_SIZE; n <= (phys + s->size - 1) / MAIN_SECTOR_SIZE; n++) {
+		if (!plan->used[n])
+			plan->count++;
+		plan->used[n] = true;
+	}
+	return ERROR_OK;
+}
+
+static int cc27xx_stage_elf(struct image *image, struct cc27xx_image *plan)
+{
+	const struct image_elf *elf = image->type_private;
+	if (elf->is_64_bit || elf->endianness != ELFDATA2LSB)
+		return ERROR_IMAGE_FORMAT_ERROR;
+	const Elf32_Ehdr *header = elf->header32;
+	/* ET_EXEC, EM_ARM. */
+	if (le_to_h_u16((const uint8_t *)&header->e_type) != 2 ||
+			le_to_h_u16((const uint8_t *)&header->e_machine) != 40 ||
+			le_to_h_u16((const uint8_t *)&header->e_phentsize) != sizeof(Elf32_Phdr))
+		return ERROR_IMAGE_FORMAT_ERROR;
+	memset(plan->bytes, 0xff, sizeof(plan->bytes));
+	bool vectors = false;
+	for (unsigned int i = 0; i < image->num_sections; i++) {
+		int ret = cc27xx_stage_segment(image, i, plan);
+		if (ret != ERROR_OK) {
+			LOG_ERROR("Invalid or overlapping CC2745R10 MAIN load segment %u", i);
+			return ret;
+		}
+		if (!image->sections[i].base_address && image->sections[i].size >= 8)
+			vectors = true;
+	}
+	uint32_t sp = le_to_h_u32(plan->bytes);
+	uint32_t reset = le_to_h_u32(plan->bytes + 4);
+	if (!vectors || (sp & 7) || sp <= CC27XX_SRAM || sp > CC27XX_SRAM_END ||
+			!cc27xx_in_code(image, reset) || !cc27xx_in_code(image, image->start_address)) {
+		LOG_ERROR("Invalid CC2745R10 application vectors or entry point");
+		return ERROR_IMAGE_FORMAT_ERROR;
+	}
+	return ERROR_OK;
+}
+
+static int cc27xx_program_elf(struct flash_bank *bank, const struct cc27xx_image *plan)
+{
+	/* Check every destination before programming any sector. Recheck at
+	 * write time and leave the boot vectors until all other CRCs pass. */
+	for (unsigned int n = 0; n < ARRAY_SIZE(plan->used); n++) {
+		if (!plan->used[n])
+			continue;
+		int ret = cc27xx_check_blank(bank, n * MAIN_SECTOR_SIZE);
+		if (ret != ERROR_OK) {
+			LOG_ERROR("CC2745R10 blank check failed for sector %u", n);
+			return ret;
+		}
+	}
+
+	for (unsigned int n = ARRAY_SIZE(plan->used); n-- > 0; ) {
+		if (!plan->used[n])
+			continue;
+		uint32_t offset = n * MAIN_SECTOR_SIZE;
+		int ret = cc27xx_write(bank, plan->bytes + offset, offset, MAIN_SECTOR_SIZE);
+		if (ret != ERROR_OK) {
+			LOG_ERROR("CC2745R10 programming failed in sector %u", n);
+			return ret;
+		}
+		keep_alive();
+	}
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(cc27xx_elf_command)
+{
+	bool program = !strcmp(CMD_NAME, "program_elf");
+	if (CMD_ARGC != (program ? 2 : 1))
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	struct image image = { 0 };
+	int ret = image_open(&image, CMD_ARGV[CMD_ARGC - 1], "elf");
+	if (ret != ERROR_OK)
+		return ret;
+	struct cc27xx_image *plan = calloc(1, sizeof(*plan));
+	ret = plan ? cc27xx_stage_elf(&image, plan) : ERROR_FAIL;
+	image_close(&image);
+	if (ret == ERROR_OK && program) {
+		struct flash_bank *bank;
+		ret = CALL_COMMAND_HANDLER(flash_command_get_bank, 0, &bank);
+		if (ret == ERROR_OK && (bank->driver != &cc27xx_flash ||
+				bank->target != get_current_target(CMD_CTX)))
+			ret = ERROR_FLASH_BANK_INVALID;
+		if (ret == ERROR_OK)
+			ret = cc27xx_program_elf(bank, plan);
+	}
+	if (ret == ERROR_OK)
+		command_print(CMD, "CC2745R10 ELF %s, %u MAIN sectors",
+				program ? "programmed and verified" : "validated", plan->count);
+	free(plan);
+	return ret;
 }
 
 COMMAND_HANDLER(cc27xx_blank_command)
@@ -369,6 +681,27 @@ COMMAND_HANDLER(cc27xx_reset_command)
 
 static const struct command_registration cc27xx_exec_commands[] = {
 	{
+		.name = "check_elf",
+		.handler = cc27xx_elf_command,
+		.mode = COMMAND_ANY,
+		.help = "Validate a MAIN-only CC2745R10 application ELF without accessing hardware",
+		.usage = "filename",
+	},
+	{
+		.name = "program_elf",
+		.handler = cc27xx_elf_command,
+		.mode = COMMAND_EXEC,
+		.help = "Program a CC2745R10 application ELF into blank MAIN sectors after reset init",
+		.usage = "bank_id filename",
+	},
+	{
+		.name = "erase_sector",
+		.handler = cc27xx_erase_command,
+		.mode = COMMAND_EXEC,
+		.help = "Erase and verify one CC2745R10 application sector using ROM after reset halt",
+		.usage = "bank_id sector_index",
+	},
+	{
 		.name = "check_blank",
 		.handler = cc27xx_blank_command,
 		.mode = COMMAND_EXEC,
@@ -395,7 +728,7 @@ static const struct command_registration cc27xx_exec_commands[] = {
 static const struct command_registration cc27xx_commands[] = {
 	{
 		.name = "cc27xx",
-		.mode = COMMAND_EXEC,
+		.mode = COMMAND_ANY,
 		.help = "CC27xx boot ROM commands",
 		.usage = "",
 		.chain = cc27xx_exec_commands,

@@ -7565,15 +7565,57 @@ openocd -c "adapter serial SERIAL_B" -c "gdb port 3364" \
 @end example
 
 The CC2745R10 exposes 928 KiB of application MAIN below the HSM region.
-CCFG and SCFG are read-only. Only the CC2745R10 part ID 0x80e8af23
-supports programming. In ROM command mode (@command{reset init}),
-@command{cc27xx check_blank cc27xx.flash.main offset} checks one aligned
-2048-byte sector. Each driver write requires one complete blank sector
-below 0xe6000. It repeats the blank check and verifies the programmed CRC
-through the ROM. Use @command{flash write_bank} with a single sector file.
-Exit ROM command mode with @command{cc27xx reset_halt 0} and halt the CPU
-before reading the data back. Never retry an interrupted write without
-checking the destination. Erase and blank-device provisioning are unsupported.
+CCFG and SCFG are read-only. Only part ID 0x80e8af23 supports programming
+and erasing. All operations are restricted to application sectors 0 through
+459 (2048 bytes each, ending before 0xe6000). Save a verified backup before
+erasing. Erase is explicit and separate from programming. Generic auto-erase,
+chip erase and provisioning are unavailable.
+
+@deffn {Command} {cc27xx check_elf} filename
+Check a little-endian ARM ELF32 executable without accessing a target.
+All file-backed load segments must fit in application MAIN at their physical
+load addresses. Supply an application ELF without CCFG or SCFG sections.
+The stack, entry point, reset vector and segment ranges are validated.
+For an offline check, use @option{-c noinit} before loading the board profile.
+@end deffn
+
+@deffn {Command} {cc27xx erase_sector} bank_id sector_index
+After @command{reset halt}, erase exactly one application sector through the
+ROM flash API. This checks hardware write protection, uses 4 KiB of backed-up
+SRAM and verifies every erased byte. For example,
+@command{cc27xx erase_sector cc27xx.flash.main 2} erases 0x1000 through
+0x17ff. The argument is a sector index. Erase only the sectors that the
+application owns. A partial sector loses any previous data outside the image.
+@end deffn
+
+@deffn {Command} {cc27xx program_elf} bank_id filename
+Use @command{reset init} to enter ROM command mode. The command validates
+the entire application, checks every destination for blankness, then writes
+whole sectors with ROM CRC verification. Unused bytes in touched sectors
+are filled with 0xff. Whole gaps are skipped. Sector zero is written last.
+For example, the following sequence assumes that you have a verified backup and all
+required sectors are blank.
+
+@example
+poll off
+reset init
+cc27xx program_elf cc27xx.flash.main application.elf
+cc27xx reset_halt 0
+poll on
+poll
+halt 1500
+verify_image application.elf
+@end example
+
+Check the readback before booting. After an interruption, reset and inspect
+the affected sectors before resuming. An interrupted operation can leave an
+incomplete image.
+@end deffn
+
+In ROM command mode, @command{cc27xx check_blank cc27xx.flash.main offset}
+checks one sector by byte offset. @command{flash write_bank} accepts a
+single complete blank application sector and verifies the written CRC.
+Use @command{cc27xx program_elf} for a full application.
 @end deffn
 
 @deffn {Flash Driver} {cc3220sf}
