@@ -221,7 +221,7 @@ static int swd_check_dpidr_final(struct adiv5_dap *dap, uint32_t dpidr)
 	 * (ADIv5.2 B2.2.4), which requires the dormant state (ADIv6 B5.3).
 	 * Switch through dormant on reconnect and quit, whichever sequence
 	 * connected this time. */
-	dap->switch_through_dormant = dp_ver >= 2;
+	dap->switch_through_dormant = dap->prefer_dormant || dp_ver >= 2;
 
 	if (is_adiv6(dap)) {
 		if (dp_ver < 3) {

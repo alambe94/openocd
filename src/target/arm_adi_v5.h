@@ -432,6 +432,8 @@ struct adiv5_dap {
 	 * Record if enter in SWD required passing through DORMANT
 	 */
 	bool switch_through_dormant;
+	/* Keep an explicit dormant preference across DPv1 reconnects. */
+	bool prefer_dormant;
 
 	/** Indicates ADI version (5, 6 or 0 for unknown) being used */
 	unsigned int adi_version;
