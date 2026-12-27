@@ -99,12 +99,21 @@ struct reply worker(uint32_t op, uint32_t offset, uint32_t len, const uint32_t *
 		return (struct reply){0, ~crc};
 	}
 
-	if (op > 3 || (op >= 2 && (offset < 4096 || offset >= CODE_LIMIT)))
+	if (op > 4 || (op >= 2 && (offset < 4096 || offset >= CODE_LIMIT)))
 		return result;
-	if (op == 2 && ((offset & 4095) || len != 4096))
+	if ((op == 2 || op == 4) && ((offset & 4095) || len != 4096))
 		return result;
+	/* Check every word in the selected sector before any write enables.
+	 * The host still checks the erase and each programmed page via DMI. */
+	if (op == 4) {
+		for (uintptr_t i = offset; i < offset + len; i += 4) {
+			if (*(volatile uint32_t *)i != 0xf3f9bda9u)
+				return (struct reply){3, 0};
+		}
+		return (struct reply){0, 0};
+	}
 	if (op == 3 && (!len || (len | offset) & 3 || len > 256 - (offset & 255)
-			|| (uintptr_t)buf != 0x20005600))
+			|| (uintptr_t)buf != 0x20005400))
 		return result;
 
 	/* CH583DS1, R8_GLOB_ROM_CFG: clearing RB_ROM_DATA_WE protects

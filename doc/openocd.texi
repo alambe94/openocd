@@ -3616,10 +3616,18 @@ Shorter writes use the direct halfword path. The 4 KiB layout remains
 read-only.
 @item
 CH582M supports sectors 1 through 111, each 4 KiB. Halt the hart and
-reserve SRAM @code{0x20005000} through @code{0x200057ff}. OpenOCD saves this SRAM, runs a
-temporary worker, then restores and verifies the SRAM. Keep the target halted if
-restoration fails. Writes require four-byte alignment and must fit
-inside one 256-byte program page. Regenerate the worker using
+reserve SRAM @code{0x20005000} through @code{0x200055ff}. OpenOCD saves
+this area and loads a temporary worker once per request. It restores
+and verifies the saved SRAM on exit. Keep the target halted if
+restoration fails.
+
+Supply one four-byte-aligned offset and a nonzero multiple of four bytes
+within the selected sector. The worker checks all 4 KiB for the erased
+pattern before enabling writes. OpenOCD splits the payload at 256-byte
+page boundaries and reads each page fragment back through debug memory
+before staging the next fragment. A failed command can leave a partial
+image. Check the target state and restore from the backup after a new
+sector erase. Regenerate the worker using
 @file{contrib/loaders/flash/ch582/generate.py} with a bare-metal RISC-V
 toolchain. Use @option{--check} to compare against the included bytes.
 @end itemize

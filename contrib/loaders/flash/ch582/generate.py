@@ -28,7 +28,7 @@ def main():
             args.prefix + "objcopy", "-O", "binary", "-j", ".text", elf, image,
         ], check=True)
         data = image.read_bytes()
-    if len(data) > 1536 or data[4:8] != bytes.fromhex("73001000"):
+    if len(data) > 1024 or data[4:8] != bytes.fromhex("73001000"):
         raise SystemExit("Worker size or EBREAK offset mismatch")
     lines = ["/* Generated from code.c with code.ld */"]
     for i in range(0, len(data), 12):

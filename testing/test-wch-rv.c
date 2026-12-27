@@ -14,7 +14,7 @@
 static struct target cpu = {.state = TARGET_HALTED};
 static struct target second = {.state = TARGET_HALTED, .coreid = 1};
 static uint8_t flash[8192];
-static uint32_t mock_status, control, mock_mask, mock_cfg, address, writes, keys;
+static uint32_t mock_status, control, mock_mask, mock_cfg, mock_address, writes, keys;
 static bool serial_matches, corrupt, timeout, drop_eop, fail_data;
 static int64_t ticks;
 
@@ -27,7 +27,8 @@ static int physical_read(struct flash_bank *bank, uint8_t *data, uint32_t off, u
 #define target_type_name(t) "riscv"
 #define target_poll(t) ERROR_OK
 static uint32_t selected_id = 0x4170052d;
-static uint8_t ram[2048], hram[2304];
+static uint8_t ram[1536], hram[2304];
+static unsigned int page_calls, fail_page, drop_after, corrupt_stage;
 static int bulk_result;
 static int bulk_read(uint32_t addr, uint8_t *data, uint32_t count);
 #define wchlink_read_code bulk_read
@@ -82,7 +83,7 @@ static int write_register(struct target *t, target_addr_t addr, uint32_t value)
 		break;
 	case H417_CTRL:
 		if (value == (H417_FLOCK | H417_PER | H417_START)) {
-			assert(control == (H417_FLOCK | H417_PER) && address == H417_CODE_BASE + LAST);
+			assert(control == (H417_FLOCK | H417_PER) && mock_address == H417_CODE_BASE + LAST);
 			for (size_t i = 0; i < sizeof(flash); i += 2)
 				h_u16_to_le(flash + i, 0xe339);
 			if (corrupt)
@@ -94,7 +95,7 @@ static int write_register(struct target *t, target_addr_t addr, uint32_t value)
 		}
 		control = value;
 		break;
-	case H417_ADDR: address = value; break;
+	case H417_ADDR: mock_address = value; break;
 	case H417_STATUS:
 		assert(value == H417_EOP);
 		mock_status &= ~value;
@@ -150,8 +151,9 @@ static int read_ram(struct target *t, target_addr_t addr, uint32_t n, uint8_t *d
 		memcpy(dest, hram, n);
 		return ERROR_OK;
 	}
-	assert(t == &cpu && addr == CH582_RAM && n == sizeof(ram));
-	memcpy(dest, ram, n);
+	assert(t == &cpu && addr >= CH582_RAM && addr < CH582_RAM + sizeof(ram));
+	assert(n <= sizeof(ram) - (addr - CH582_RAM));
+	memcpy(dest, ram + (addr - CH582_RAM), n);
 	return ERROR_OK;
 }
 
@@ -168,6 +170,8 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 	assert(addr == CH582_RAM || addr == CH582_RAM + CH582_BUFFER);
 	assert(n <= sizeof(ram) - (addr - CH582_RAM));
 	memcpy(ram + (addr - CH582_RAM), src, n);
+	if (addr == CH582_RAM + CH582_BUFFER && corrupt_stage == page_calls + 1)
+		ram[CH582_BUFFER] ^= 1;
 	if ((n == sizeof(ram) && damage_restore) || (n != sizeof(ram) && damage_loader))
 		ram[0] ^= 1;
 	return ERROR_OK;
@@ -209,6 +213,14 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 	}
 	assert(offset >= CH582_LAST && offset < CH582_CODE_SIZE);
 	assert(length <= CH582_CODE_SIZE - offset);
+	if (op == CH582_BLANK) {
+		assert(offset == CH582_LAST && length == 4096);
+		for (size_t i = 0; i < length; i += 4) {
+			if (le_to_h_u32(flash + i) != 0xf3f9bda9)
+				buf_set_u32(params[0].value, 0, 32, 3);
+		}
+		return ERROR_OK;
+	}
 	writes++;
 	if (op == CH582_ERASE) {
 		assert(offset == CH582_LAST && length == 4096);
@@ -217,7 +229,13 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 	} else {
 		assert(op == CH582_WRITE && !((offset | length) & 3));
 		assert(length > 0 && length <= 256 - offset % 256);
+		if (++page_calls == fail_page) {
+			buf_set_u32(params[0].value, 0, 32, 1);
+			return ERROR_OK;
+		}
 		memcpy(flash + (offset - CH582_LAST), ram + CH582_BUFFER, length);
+		if (page_calls == drop_after)
+			serial_matches = false;
 	}
 	if (corrupt)
 		flash[offset - CH582_LAST] ^= 1;
@@ -267,7 +285,52 @@ static void check_ch582(void)
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	assert(wch_write(&b, data, CH582_LAST + 2, 4) == ERROR_FLASH_DST_BREAKS_ALIGNMENT);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	assert(wch_write(&b, data, CH582_LAST + 252, 8) == ERROR_FLASH_DST_BREAKS_ALIGNMENT);
+	page_calls = 0;
+	assert(wch_write(&b, data, CH582_LAST + 252, 8) == ERROR_OK && page_calls == 2);
+	assert(!memcmp(flash + 252, data, 8));
+	assert(!memcmp(original, ram, sizeof(ram)));
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	flash[4095] ^= 1;
+	page_calls = 0;
+	assert(wch_write(&b, data, CH582_LAST, 4) == ERROR_FLASH_SECTOR_NOT_ERASED && !page_calls);
+	assert(!memcmp(original, ram, sizeof(ram)));
+	uint8_t whole[4096];
+	for (unsigned int i = 0; i < sizeof(whole); i++)
+		whole[i] = i * 3 + i / 256;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	fail_page = 3;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
+	assert(page_calls == 3 && !memcmp(flash, whole, 512) && le_to_h_u32(flash + 512) == 0xf3f9bda9);
+	assert(!memcmp(original, ram, sizeof(ram)));
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_SECTOR_NOT_ERASED);
+	fail_page = 0;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	page_calls = 0;
+	corrupt_stage = 2;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
+	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
+	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
+	corrupt_stage = 0;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	page_calls = 0;
+	drop_after = 1;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_PROTECTED);
+	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
+	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
+	drop_after = 0;
+	serial_matches = true;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	page_calls = 0;
+	corrupt = true;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
+	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
+	corrupt = false;
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	page_calls = 0;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_OK && page_calls == 16);
+	assert(!memcmp(flash, whole, sizeof(whole)) && !memcmp(original, ram, sizeof(ram)));
+	assert(wch_erase(&b, 111, 111) == ERROR_OK);
+	assert(wch_write(&b, whole, CH582_LAST, 4100) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	assert(wch_write(&b, data, CH582_CODE_SIZE - 4, 8) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
