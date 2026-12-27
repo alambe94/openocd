@@ -3561,9 +3561,18 @@ openocd -c "adapter serial SERIAL" -c "set WCH_TARGET ch32h417" -f target/wch-li
 
 Use @code{ch582} for a CH582M or @code{ch32h417} for both CH32H417 harts.
 The latter exposes two consecutive GDB ports, starting with hart zero.
-Connect both clients before releasing either hart. Detach hart one first.
-Resuming hart zero while attaching the second client can interrupt
-register reads. The CH582M profile still needs full live qualification.
+For simultaneous probes, run one process per serial and use different
+GDB, Tcl and telnet ports. For example, start a second instance with
+@example
+openocd -c "adapter serial SECOND" -c "set WCH_TARGET ch582" \
+  -c "gdb port 3340" -c "tcl port disabled" -c "telnet port disabled" \
+  -f target/wch-linkrv.cfg
+@end example
+
+When a GDB client detaches, its hart resumes. Make sure both CH32H417
+harts have valid code to execute. A reset during application startup
+can disrupt a client on the other hart. If OpenOCD reports unexpected
+resets, check the boot entries before diagnosing a transport failure.
 The driver bounds hart discovery by the selected chip because unused
 hart selectors can alias a real hart. Enumeration and all transfers use
 the selected device interface. Reconnect explicitly after removal.
