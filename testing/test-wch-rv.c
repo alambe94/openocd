@@ -33,6 +33,7 @@ static uint8_t ram[1536], hram[2304];
 static unsigned int page_calls, fail_page, drop_after, corrupt_stage;
 static int bulk_result;
 static unsigned int scan_count, dmi_bytes, saved_size;
+static unsigned int worker_uploads, ram_restores, hram_restores;
 static bool corrupt_middle, stale_scan, damage_scan_restore, damage_scan_load, damage_edge;
 static int bulk_read(uint32_t addr, uint8_t *data, uint32_t count);
 #define wchlink_read_code bulk_read
@@ -175,6 +176,8 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 	if (addr == H417_RAM || addr == H417_RAM + H417_BUFFER) {
 		assert(n <= sizeof(hram) - (addr - H417_RAM));
 		memcpy(hram + (addr - H417_RAM), src, n);
+		if (n == sizeof(hram))
+			hram_restores++;
 		if (n < 128 && (scan_count ? damage_scan_restore : damage_scan_load)) {
 			hram[0] ^= 1;
 			damage_scan_load = false;
@@ -186,6 +189,12 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 	assert(addr == CH582_RAM || addr == CH582_RAM + CH582_BUFFER);
 	assert(n <= sizeof(ram) - (addr - CH582_RAM));
 	memcpy(ram + (addr - CH582_RAM), src, n);
+	if (addr == CH582_RAM) {
+		if (n > CH582_CODE)
+			ram_restores++;
+		else
+			worker_uploads++;
+	}
 	if (addr == CH582_RAM + CH582_BUFFER && corrupt_stage == page_calls + 1)
 		ram[CH582_BUFFER] ^= 1;
 	if ((n > 704 && damage_restore) || (n <= 704 && damage_loader))
@@ -311,10 +320,10 @@ static void check_ch582(void)
 	reject_worker = false;
 	assert(!writes && !memcmp(original, ram, sizeof(ram)));
 	uint32_t crc = 0;
-	assert(ch582_worker(&b, CH582_CRC_DATA, 0, NULL, 0, &crc) == ERROR_OK);
+	assert(ch582_checksum(&b, CH582_CRC_DATA, &crc) == ERROR_OK);
 	assert(crc == 0x12345678 && !writes);
 	damage_restore = true;
-	assert(ch582_worker(&b, CH582_CRC_CODE, 0, NULL, 0, &crc) == ERROR_FLASH_OPERATION_FAILED);
+	assert(ch582_checksum(&b, CH582_CRC_CODE, &crc) == ERROR_FLASH_OPERATION_FAILED);
 	damage_restore = false;
 	memcpy(ram, original, sizeof(ram));
 	corrupt = true;
@@ -414,7 +423,28 @@ static void check_ch582(void)
 	uint8_t two[8192];
 	for (unsigned int j = 0; j < sizeof(two); j++)
 		two[j] = j * 5 + j / 4096;
+	worker_uploads = ram_restores = 0;
 	assert(wch_write(&b, two, 0, sizeof(two)) == ERROR_OK && !memcmp(two, flash, sizeof(two)));
+	assert(worker_uploads == 1 && ram_restores == 1);
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	assert(worker_uploads == 2 && ram_restores == 2);
+	/* Stage only four bytes first, then fail inside the second sector.
+	 * The saved window must still cover a full page. */
+	page_calls = 0;
+	fail_page = 3;
+	assert(wch_write(&b, two, 0, 4100) == ERROR_FLASH_OPERATION_FAILED);
+	assert(worker_uploads == 3 && ram_restores == 3 && saved_size == CH582_BUFFER + CH582_PAGE);
+	assert(!memcmp(two + 4096, flash + 4096, 4) && !memcmp(two, flash, 256));
+	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
+	assert(!memcmp(original, ram, sizeof(ram)) && !priv.erased);
+	fail_page = 0;
+	damage_restore = true;
+	assert(wch_erase(&b, 0, 1) == ERROR_FLASH_OPERATION_FAILED && !priv.erased);
+	assert(wch_write(&b, two, 0, 4100) == ERROR_FLASH_SECTOR_NOT_ERASED);
+	damage_restore = false;
+	memcpy(ram, original, sizeof(ram));
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	assert(wch_write(&b, two, 0, 4100) == ERROR_OK && !memcmp(two, flash, 4100));
 	assert(!memcmp(original, ram, sizeof(ram)));
 	free(b.sectors);
 }
@@ -534,7 +564,9 @@ int main(void)
 	assert(wch_write(&b, pattern, LAST, 2048) == ERROR_FLASH_OPERATION_FAILED && control == LOCKED);
 	corrupt = false;
 	assert(wch_erase(&b, 119, 119) == ERROR_OK);
+	hram_restores = 0;
 	assert(wch_write(&b, pattern, LAST, sizeof(pattern)) == ERROR_OK && control == LOCKED);
+	assert(hram_restores == 1);
 	assert(!memcmp(flash, pattern, sizeof(pattern)));
 	for (unsigned int i = 0; i < sizeof(hram); i++)
 		assert(hram[i] == 0x73);

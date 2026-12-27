@@ -263,7 +263,6 @@ static int h417_finish(struct target *t, int result)
 #define CH582_BUFFER (CH582_CODE + 256)
 #define CH582_PAGE 256
 #define CH582_SECTOR 4096
-#define CH582_RAM_SIZE (CH582_BUFFER + CH582_PAGE)
 #include "../../../contrib/loaders/flash/ch582/code.inc"
 #define CH582_CRC_CODE 0
 #define CH582_CRC_DATA 1
@@ -315,6 +314,53 @@ static int wch_stage(struct target *t, uint32_t address, const uint8_t *data,
 	return ret;
 }
 
+#define H417_RAM 0x20100000
+#define H417_BUFFER 256
+#define H417_CHUNK 2048
+
+/* The work area belongs to exactly one synchronous flash command. Always
+ * back up its largest possible use, even when the first (highest) sector
+ * only contains a short tail. Never keep target state across commands. */
+struct wch_work {
+	uint8_t saved[H417_BUFFER + H417_CHUNK];
+	uint32_t span;
+	uint32_t total;
+	uint8_t cfg;
+};
+
+static int wch_save(struct target *t, struct wch_work *work, uint32_t address, uint32_t span)
+{
+	if (span > sizeof(work->saved))
+		return ERROR_FAIL;
+	if (work->span)
+		return span <= work->span ? ERROR_OK : ERROR_FAIL;
+	int ret = target_read_buffer(t, address, span, work->saved);
+	if (ret == ERROR_OK)
+		work->span = span;
+	return ret;
+}
+
+static int wch_restore(struct flash_bank *bank, struct wch_work *work, int result)
+{
+	if (!work->span)
+		return result;
+	struct wch_bank *priv = bank->driver_priv;
+	struct target *t = bank->target;
+	uint32_t addr = priv->h417 ? H417_RAM : CH582_RAM;
+	uint8_t check[sizeof(work->saved)];
+	if (t->state != TARGET_HALTED ||
+			wch_stage(t, addr, work->saved, work->span, check) != ERROR_OK) {
+		LOG_ERROR("Cannot verify WCH SRAM restoration. Keep target halted.");
+		return ERROR_FLASH_OPERATION_FAILED;
+	}
+	if (!priv->h417) {
+		uint8_t restored;
+		if (target_read_u8(t, 0x40001044, &restored) != ERROR_OK || (restored ^ work->cfg) & 0xf0)
+			return ERROR_FLASH_OPERATION_FAILED;
+	}
+	return result;
+}
+
 static int ch582_pages(struct flash_bank *bank, uint32_t offset, const uint8_t *data, uint32_t length)
 {
 	struct target *t = bank->target;
@@ -339,7 +385,7 @@ static int ch582_pages(struct flash_bank *bank, uint32_t offset, const uint8_t *
 	return ret;
 }
 
-static int ch582_worker(struct flash_bank *bank, unsigned int op,
+static int ch582_worker(struct flash_bank *bank, struct wch_work *work, unsigned int op,
 		uint32_t offset, const uint8_t *data, uint32_t length, uint32_t *crc)
 {
 	const uint8_t *code = ch582_crc_code;
@@ -348,7 +394,7 @@ static int ch582_worker(struct flash_bank *bank, unsigned int op,
 	if (op == CH582_WRITE) {
 		code = ch582_write_code;
 		code_size = sizeof(ch582_write_code);
-		span += MIN(length, CH582_PAGE);
+		span += MIN(work->total, CH582_PAGE);
 	} else if (op == CH582_ERASE) {
 		code = ch582_erase_code;
 		code_size = sizeof(ch582_erase_code);
@@ -372,28 +418,32 @@ static int ch582_worker(struct flash_bank *bank, unsigned int op,
 			code_size > CH582_CODE)
 		return ERROR_FLASH_PROTECTED;
 
-	uint8_t original[CH582_RAM_SIZE], check[CH582_RAM_SIZE];
-	int ret = target_read_buffer(t, CH582_RAM, span, original);
-	if (ret != ERROR_OK)
-		return ret;
-	ret = wch_stage(t, CH582_RAM, code, code_size, check);
-	if (ret == ERROR_OK) {
-		if (op == CH582_WRITE)
-			ret = ch582_pages(bank, offset, data, length);
-		else
-			ret = ch582_run(t, op, offset, length, crc);
-		if (ret == ERROR_OK && op == CH582_ERASE)
-			ret = ch582_run(t, CH582_BLANK, offset, length, NULL);
+	/* The worker has no mutable static state. Stage it once, but recheck
+	 * the target and ROM configuration before every sector. */
+	int ret = ERROR_OK;
+	if (!work->span) {
+		work->cfg = cfg;
+		ret = wch_save(t, work, CH582_RAM, span);
+		if (ret == ERROR_OK) {
+			uint8_t check[CH582_CODE];
+			ret = wch_stage(t, CH582_RAM, code, code_size, check);
+		}
+		if (ret != ERROR_OK)
+			return ret;
 	}
-
-	if (t->state != TARGET_HALTED || wch_stage(t, CH582_RAM, original, span, check) != ERROR_OK) {
-		LOG_ERROR("Could not verify CH582M SRAM restoration. Keep target halted.");
-		return ERROR_FLASH_OPERATION_FAILED;
-	}
-	uint8_t restored;
-	if (target_read_u8(t, 0x40001044, &restored) != ERROR_OK || (restored ^ cfg) & 0xf0)
-		return ERROR_FLASH_OPERATION_FAILED;
+	if (op == CH582_WRITE)
+		return ch582_pages(bank, offset, data, length);
+	ret = ch582_run(t, op, offset, length, crc);
+	if (ret == ERROR_OK && op == CH582_ERASE)
+		ret = ch582_run(t, CH582_BLANK, offset, length, NULL);
 	return ret;
+}
+
+static int ch582_checksum(struct flash_bank *bank, unsigned int op, uint32_t *crc)
+{
+	struct wch_work work = {0};
+	int ret = ch582_worker(bank, &work, op, 0, NULL, 0, crc);
+	return wch_restore(bank, &work, ret);
 }
 
 COMMAND_HANDLER(wch_crc)
@@ -410,7 +460,7 @@ COMMAND_HANDLER(wch_crc)
 		return ERROR_COMMAND_ARGUMENT_INVALID;
 	uint32_t crc;
 	unsigned int op = !strcmp(CMD_ARGV[1], "code") ? CH582_CRC_CODE : CH582_CRC_DATA;
-	ret = ch582_worker(bank, op, 0, NULL, 0, &crc);
+	ret = ch582_checksum(bank, op, &crc);
 	if (ret == ERROR_OK)
 		command_print(CMD, "CH582M %s CRC32 0x%08" PRIx32, CMD_ARGV[1], crc);
 	return ret;
@@ -472,7 +522,7 @@ static int h417_erase(struct target *t, struct flash_sector *page)
 	return h417_finish(t, ret);
 }
 
-static int h417_blank(struct flash_bank *bank, const struct flash_sector *page);
+static int h417_blank(struct flash_bank *bank, struct wch_work *work, const struct flash_sector *page);
 
 /* A worker has checked every word on the target. Also read back both
  * ends via DMI, independently of the worker and the bulk data pipe. */
@@ -484,7 +534,7 @@ static int wch_blank_edges(struct flash_bank *bank, const struct flash_sector *p
 	return ret;
 }
 
-static int wch_erase_one(struct flash_bank *bank, unsigned int sector)
+static int wch_erase_one(struct flash_bank *bank, struct wch_work *work, unsigned int sector)
 {
 	struct wch_bank *priv = bank->driver_priv;
 	int ret = priv->h417 ? h417_preflight(bank, sector) : wch_probe(bank);
@@ -495,9 +545,9 @@ static int wch_erase_one(struct flash_bank *bank, unsigned int sector)
 	if (priv->h417) {
 		ret = h417_erase(bank->target, page);
 		if (ret == ERROR_OK)
-			ret = h417_blank(bank, page);
+			ret = h417_blank(bank, work, page);
 	} else {
-		ret = ch582_worker(bank, CH582_ERASE, page->offset, NULL, page->size, NULL);
+		ret = ch582_worker(bank, work, CH582_ERASE, page->offset, NULL, page->size, NULL);
 	}
 	if (ret == ERROR_OK)
 		ret = wch_blank_edges(bank, page);
@@ -516,14 +566,19 @@ static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int l
 		return ERROR_FLASH_SECTOR_INVALID;
 	if (last >= bank->num_sectors || !wch_permitted(priv, first) || !wch_permitted(priv, last))
 		return ERROR_FLASH_PROTECTED;
+	struct wch_work work = {0};
+	int ret = ERROR_OK;
 	for (unsigned int i = last + 1; i > first; i--) {
-		int ret = wch_erase_one(bank, i - 1);
+		ret = wch_erase_one(bank, &work, i - 1);
 		if (ret != ERROR_OK) {
 			LOG_ERROR("Stopped erasing application sector %u", i - 1);
-			return ret;
+			break;
 		}
 		keep_alive();
 	}
+	ret = wch_restore(bank, &work, ret);
+	if (ret != ERROR_OK)
+		return ret;
 	priv->first_erased = first;
 	priv->last_erased = last;
 	priv->erased = true;
@@ -531,10 +586,6 @@ static int wch_erase(struct flash_bank *bank, unsigned int first, unsigned int l
 }
 
 /* Stack-free code on hart 0, followed by a 2 KiB staging area. */
-#define H417_RAM 0x20100000
-#define H417_BUFFER 256
-#define H417_CHUNK 2048
-
 static int h417_run(struct target *t, uint32_t dest, uint32_t len, uint32_t page)
 {
 	struct reg_param params[4];
@@ -561,16 +612,17 @@ static int h417_run(struct target *t, uint32_t dest, uint32_t len, uint32_t page
 	return ret;
 }
 
-/* Run the read-only scanner with the controller locked. Save, verify and
- * restore its small SRAM window even on a failed upload or a dirty page. */
-static int h417_blank(struct flash_bank *bank, const struct flash_sector *page)
+/* The scanner runs with the controller locked. The subsequent writer
+ * shares its SRAM backup and replaces the scanner before programming. */
+static int h417_blank(struct flash_bank *bank, struct wch_work *work, const struct flash_sector *page)
 {
 	static const uint8_t scan[] = {
 #include "../../../contrib/loaders/flash/ch32h417/blank.inc"
 	};
 	struct target *t = bank->target;
-	uint8_t original[sizeof(scan)], check[sizeof(scan)];
-	int ret = target_read_buffer(t, H417_RAM, sizeof(scan), original);
+	uint8_t check[sizeof(scan)];
+	uint32_t span = work->total < 128 ? sizeof(scan) : H417_BUFFER + MIN(work->total, H417_CHUNK);
+	int ret = wch_save(t, work, H417_RAM, span);
 	if (ret != ERROR_OK)
 		return ret;
 	ret = wch_stage(t, H417_RAM, scan, sizeof(scan), check);
@@ -579,10 +631,6 @@ static int h417_blank(struct flash_bank *bank, const struct flash_sector *page)
 	if (ret == ERROR_OK) {
 		uint32_t address = H417_CODE_BASE + page->offset;
 		ret = h417_run(t, address, 0, address);
-	}
-	if (t->state != TARGET_HALTED || wch_stage(t, H417_RAM, original, sizeof(scan), check) != ERROR_OK) {
-		LOG_ERROR("Cannot verify CH32H417 scanner SRAM restoration. Keep both harts halted.");
-		return ERROR_FLASH_OPERATION_FAILED;
 	}
 	return ret;
 }
@@ -595,14 +643,10 @@ static int h417_program(struct flash_bank *bank, const uint8_t *data,
 	};
 	struct target *t = bank->target;
 	const struct flash_sector *page = &bank->sectors[offset / 8192];
-	uint8_t original[H417_BUFFER + H417_CHUNK], check[sizeof(original)];
-	uint32_t span = H417_BUFFER + MIN(count, H417_CHUNK);
+	uint8_t check[H417_BUFFER + H417_CHUNK];
 	if (sizeof(code) > H417_BUFFER)
 		return ERROR_FAIL;
-	int ret = target_read_buffer(t, H417_RAM, span, original);
-	if (ret != ERROR_OK)
-		return ret;
-	ret = target_write_buffer(t, H417_RAM, sizeof(code), code);
+	int ret = target_write_buffer(t, H417_RAM, sizeof(code), code);
 	for (uint32_t i = 0; ret == ERROR_OK && i < count; i += H417_CHUNK) {
 		uint32_t len = MIN(count - i, H417_CHUNK);
 		ret = target_write_buffer(t, H417_RAM + H417_BUFFER, len, data + i);
@@ -624,21 +668,17 @@ static int h417_program(struct flash_bank *bank, const uint8_t *data,
 			ret = h417_run(t, H417_CODE_BASE + offset + i, len, H417_CODE_BASE + page->offset);
 		ret = h417_finish(t, ret);
 	}
-	if (t->state != TARGET_HALTED || wch_stage(t, H417_RAM, original, span, check) != ERROR_OK) {
-		LOG_ERROR("Cannot verify CH32H417 SRAM restoration. Keep both harts halted.");
-		return ERROR_FLASH_OPERATION_FAILED;
-	}
 	return ret;
 }
 
-static int wch_write_one(struct flash_bank *bank, const uint8_t *data,
+static int wch_write_one(struct flash_bank *bank, struct wch_work *work, const uint8_t *data,
 		uint32_t offset, uint32_t count, unsigned int sector)
 {
 	struct wch_bank *priv = bank->driver_priv;
 	struct flash_sector *page = &bank->sectors[sector];
 	int ret = priv->h417 ? h417_preflight(bank, sector) : wch_probe(bank);
 	if (priv->h417 && ret == ERROR_OK) {
-		ret = h417_blank(bank, page);
+		ret = h417_blank(bank, work, page);
 		if (ret == ERROR_OK)
 			ret = wch_blank_edges(bank, page);
 		if (ret == ERROR_OK && count < 128)
@@ -650,7 +690,7 @@ static int wch_write_one(struct flash_bank *bank, const uint8_t *data,
 	struct target *t = bank->target;
 	page->is_erased = -1;
 	if (!priv->h417) {
-		ret = ch582_worker(bank, CH582_WRITE, offset, data, count, NULL);
+		ret = ch582_worker(bank, work, CH582_WRITE, offset, data, count, NULL);
 	} else if (count >= 128) {
 		ret = h417_program(bank, data, offset, count);
 	} else {
@@ -691,17 +731,19 @@ static int wch_write(struct flash_bank *bank, const uint8_t *data,
 	if (first < priv->first_erased || last > priv->last_erased || last >= bank->num_sectors ||
 			!wch_permitted(priv, first) || !wch_permitted(priv, last))
 		return ERROR_FLASH_DST_OUT_OF_BANK;
+	struct wch_work work = {.total = count};
+	int ret = ERROR_OK;
 	for (unsigned int i = last + 1; i > first; i--) {
 		uint32_t start = MAX(offset, bank->sectors[i - 1].offset);
 		uint32_t end = MIN(offset + count, i * size);
-		int ret = wch_write_one(bank, data + (start - offset), start, end - start, i - 1);
+		ret = wch_write_one(bank, &work, data + (start - offset), start, end - start, i - 1);
 		if (ret != ERROR_OK) {
 			LOG_ERROR("Stopped programming application sector %u", i - 1);
-			return ret;
+			break;
 		}
 		keep_alive();
 	}
-	return ERROR_OK;
+	return wch_restore(bank, &work, ret);
 }
 
 static int wch_info(struct flash_bank *bank, struct command_invocation *cmd)
