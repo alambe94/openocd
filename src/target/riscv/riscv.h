@@ -355,6 +355,8 @@ struct riscv_info {
 	enum riscv_mem_access_method mem_access_methods[RISCV_MEM_ACCESS_MAX_METHODS_NUM];
 
 	unsigned int num_enabled_mem_access_methods;
+	/* Some debug modules silently ignore ABSTRACTAUTO on repeated accesses. */
+	bool progbuf_single;
 
 	/* Different memory regions may need different methods but single configuration is applied
 	 * for all. Following flags are used to warn only once about failing memory access method. */
