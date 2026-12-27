@@ -4828,6 +4828,29 @@ access_memory_abstract(struct target *target, const struct riscv_mem_access_args
 	return result;
 }
 
+/* A CH582M can acknowledge a batch but repeat the preceding DATA0 value.
+ * Reuse the one-element transfer for every address. A zero increment
+ * represents a FIFO, so advance the buffer independently of the address. */
+static struct mem_access_result
+access_progbuf_single(struct target *target, struct riscv_mem_access_args args)
+{
+	const bool read = riscv_mem_access_is_read(args);
+	const uint32_t count = args.count;
+	args.count = 1;
+	for (uint32_t i = 0; i < count; i++) {
+		struct mem_access_result result = access_memory_progbuf(target, args);
+		if (!is_mem_access_ok(result))
+			return result;
+		args.address += args.increment;
+		if (read)
+			args.read_buffer += args.size;
+		else
+			args.write_buffer += args.size;
+		keep_alive();
+	}
+	return mem_access_result(MEM_ACCESS_OK);
+}
+
 static int
 riscv013_access_memory(struct target *target, const struct riscv_mem_access_args args)
 {
@@ -4861,7 +4884,10 @@ riscv013_access_memory(struct target *target, const struct riscv_mem_access_args
 		enum riscv_mem_access_method method = r->mem_access_methods[i];
 		switch (method) {
 		case RISCV_MEM_ACCESS_PROGBUF:
-			skip_reason[method] = access_memory_progbuf(target, args);
+			if (r->progbuf_single && args.count > 1)
+				skip_reason[method] = access_progbuf_single(target, args);
+			else
+				skip_reason[method] = access_memory_progbuf(target, args);
 			break;
 		case RISCV_MEM_ACCESS_SYSBUS:
 			skip_reason[method] = access_memory_sysbus(target, args);

@@ -4636,7 +4636,7 @@ COMMAND_HANDLER(riscv_mem_access)
 
 			switch (r->mem_access_methods[i]) {
 			case RISCV_MEM_ACCESS_PROGBUF:
-				command_print_sameline(CMD, "progbuf");
+				command_print_sameline(CMD, "%s", r->progbuf_single ? "progbuf_single" : "progbuf");
 				break;
 			case RISCV_MEM_ACCESS_SYSBUS:
 				command_print_sameline(CMD, "sysbus");
@@ -4655,13 +4655,15 @@ COMMAND_HANDLER(riscv_mem_access)
 	if (CMD_ARGC > RISCV_MEM_ACCESS_MAX_METHODS_NUM)
 		return ERROR_COMMAND_SYNTAX_ERROR;
 
+	/* Do not fall back to another method after a partial write. */
+	bool single = CMD_ARGC == 1 && !strcmp(CMD_ARGV[0], "progbuf_single");
 	unsigned int progbuf_cnt = 0;
 	unsigned int sysbus_cnt = 0;
 	unsigned int abstract_cnt = 0;
 
 	// Check argument validity.
 	for (unsigned int i = 0; i < CMD_ARGC; i++) {
-		if (strcmp("progbuf", CMD_ARGV[i]) == 0) {
+		if (single || strcmp("progbuf", CMD_ARGV[i]) == 0) {
 			progbuf_cnt++;
 		} else if (strcmp("sysbus", CMD_ARGV[i]) == 0) {
 			sysbus_cnt++;
@@ -4669,7 +4671,7 @@ COMMAND_HANDLER(riscv_mem_access)
 			abstract_cnt++;
 		} else {
 			command_print(CMD, "unknown method '%s', "
-				"must be one of: 'progbuf', 'sysbus' or 'abstract'", CMD_ARGV[i]);
+				"use 'progbuf', 'sysbus', 'abstract' or 'progbuf_single' alone", CMD_ARGV[i]);
 			return ERROR_COMMAND_ARGUMENT_INVALID;
 		}
 	}
@@ -4679,9 +4681,10 @@ COMMAND_HANDLER(riscv_mem_access)
 	}
 
 	// Arguments are valid, store them.
+	r->progbuf_single = single;
 	r->num_enabled_mem_access_methods = CMD_ARGC;
 	for (unsigned int i = 0; i < CMD_ARGC; i++) {
-		if (strcmp("progbuf", CMD_ARGV[i]) == 0)
+		if (single || strcmp("progbuf", CMD_ARGV[i]) == 0)
 			r->mem_access_methods[i] = RISCV_MEM_ACCESS_PROGBUF;
 		else if (strcmp("sysbus", CMD_ARGV[i]) == 0)
 			r->mem_access_methods[i] = RISCV_MEM_ACCESS_SYSBUS;
@@ -5993,7 +5996,7 @@ static const struct command_registration riscv_exec_command_handlers[] = {
 		.mode = COMMAND_ANY,
 		.usage = "[method1 [method2 [method3]]]",
 		.help = "Configure which memory access methods shall be used and in which order "
-			"of priority. Method can be one of: 'progbuf', 'sysbus' or 'abstract'."
+			"of priority. Use 'progbuf', 'sysbus', 'abstract' or 'progbuf_single' alone."
 	},
 	{
 		.name = "expose_csrs",

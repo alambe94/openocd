@@ -12483,6 +12483,10 @@ With no parameter, this command displays the configured memory access method(s).
 Available methods are:
 @itemize
 @item @code{progbuf} - Use RISC-V Debug Program Buffer to access memory.
+@item @code{progbuf_single} - Use one program-buffer transfer per element
+on RISC-V Debug 0.13 targets with unreliable batching. Specify this method
+alone. The WCH-LinkRV CH582M profile selects it for both reads and writes.
+Large transfers can be slower.
 @item @code{sysbus} - Access memory via RISC-V Debug System Bus interface.
 @item @code{abstract} - Access memory via RISC-V Debug abstract commands.
 @end itemize
