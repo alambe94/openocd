@@ -3554,6 +3554,8 @@ This driver translates a single virtual JTAG DTM into LinkRV SDI requests
 for the standard RISC-V target. Physical JTAG, external reset, adapter
 speed selection and programming through the debug profile are unsupported. Attaching can
 halt the target. Resume each hart before ending a session.
+On CH582M the @command{reset} command asks the probe for a soft reset, so
+@command{reset halt} stops at PC zero. CH32H417 has no @command{reset} support.
 
 @example
 openocd -c "adapter serial SERIAL" -c "set WCH_TARGET ch32h417" -f target/wch-linkrv.cfg
@@ -3720,6 +3722,12 @@ Use immediately before @command{shutdown}. Check the log for
 at PC zero. Reconnect, select hart zero and issue @command{resume}
 to start the verified boot code. Use a fresh debugger session once
 the application has started. This command does not assert SRST.
+@end deffn
+
+@deffn {Command} {wchlink reset}
+Request a LinkRV soft reset now. The CH582M target profile uses it for
+@command{reset}, which also updates the state OpenOCD keeps for the core.
+Prefer @command{reset halt} or @command{reset run}.
 @end deffn
 
 @deffn {Command} {wch_ch582_crc} bank_id code|data

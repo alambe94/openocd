@@ -497,7 +497,24 @@ COMMAND_HANDLER(link_reset_on_exit_command)
 	return ERROR_OK;
 }
 
+/* The CH582M stays halted at PC zero. The target script tells the core. */
+COMMAND_HANDLER(link_reset_command)
+{
+	if (CMD_ARGC)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+	if (!wchlink_flash_ready(family == LINK_CH582 ? 0x82000000 : 0x4170052d, true))
+		return ERROR_FAIL;
+	return link_reset_run();
+}
+
 static const struct command_registration link_commands[] = {
+	{
+		.name = "reset",
+		.mode = COMMAND_EXEC,
+		.handler = link_reset_command,
+		.usage = "",
+		.help = "Soft reset now. Used by the CH582M reset command",
+	},
 	{
 		.name = "reset_on_exit",
 		.mode = COMMAND_EXEC,
