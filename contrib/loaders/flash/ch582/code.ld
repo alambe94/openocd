@@ -4,5 +4,5 @@ SECTIONS {
 	.text : { KEEP(*(.entry)) *(.text*) *(.rodata*) }
 	.unexpected : { *(.data*) *(.sdata*) *(.bss*) *(.sbss*) }
 	ASSERT(SIZEOF(.unexpected) == 0, "Loader must be self-contained")
-	ASSERT(SIZEOF(.text) <= 704, "Loader overlaps stack")
+	ASSERT(SIZEOF(.text) <= 1280, "Loader overlaps stack")
 }

@@ -3634,17 +3634,21 @@ Shorter writes use the direct halfword path. The 4 KiB layout remains
 read-only.
 @item
 CH582M has sectors 0 through 111, each 4 KiB. Halt the hart and
-reserve SRAM @code{0x20005000} through @code{0x200054bf}. OpenOCD saves
-960 bytes plus up to one 256-byte payload for programming, then loads
+reserve SRAM @code{0x20005000} through @code{0x200065ff}. OpenOCD saves
+1536 bytes, plus 4 KiB for programming, then loads
 only the requested CRC, erase or program routine. It restores and
 verifies the saved SRAM on exit. Keep the target halted if
 restoration fails.
 
 Supply a four-byte-aligned offset and a nonzero multiple of four bytes
 within the selected range. The worker checks all 4 KiB of each sector
-for the erased pattern before enabling writes. OpenOCD splits the payload at 256-byte
-page boundaries and reads each page fragment back through debug memory
-before staging the next fragment. A failed command can leave a partial
+for the erased pattern before enabling writes. One run of the worker
+serves the whole command. OpenOCD streams each sector to it through the
+debug data registers, followed by a CRC32. The worker programs a sector
+only when the CRC matches, then compares the flash with the data it
+received. OpenOCD reads the first and last 64 bytes of the range through
+debug memory. If the host stops sending, the worker stops by itself, after
+16 seconds at the 6.4 MHz reset clock. A failed command can leave a partial
 image. Check the target state and restore from the backup after a new
 sector erase. Regenerate the worker using
 @file{contrib/loaders/flash/ch582/generate.py} with a bare-metal RISC-V
@@ -3663,7 +3667,8 @@ permission. An interrupted write requires a fresh erase. After erasing, the
 target checks every word against the chip-specific erased pattern and
 OpenOCD checks the first and last 64 bytes independently over the debug
 link. The target repeats the full blank check before programming.
-OpenOCD verifies all programmed bytes by readback. Data flash,
+On CH32H417 OpenOCD verifies all programmed bytes by readback. On CH582M
+the worker compares them. Data flash,
 option bytes and controller mass erase commands are excluded.
 
 @strong{Application mode can overwrite the boot sector.} The following
@@ -3694,6 +3699,12 @@ controller and SRAM state, then recover using the verified backup.
 Compare the complete bank with the intended image before resuming.
 Separate write requests each require their own erase. Merge segments
 sharing a sector before programming.
+
+In application mode, verifying more than 512 bytes of CH582M CodeFlash with
+@command{flash verify_image} compares a CRC32 computed on the target, plus
+the first and last 64 bytes read through debug memory. Use
+@command{flash verify_bank} to read back and compare every byte, which takes
+about 90 seconds for 320 KiB.
 
 When a CH32H417 ELF contains flash load addresses relative to zero,
 pass @code{0x08000000} as the relocation offset to @command{flash write_image}.
