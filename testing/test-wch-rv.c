@@ -7,6 +7,7 @@
 #include <jtag/drivers/wchlink.h>
 #include <assert.h>
 #include <target/algorithm.h>
+#include <target/riscv/riscv.h>
 #ifdef NDEBUG
 #error "Offline checks require assert"
 #endif
@@ -29,8 +30,8 @@ static int physical_read(struct flash_bank *bank, uint8_t *data, uint32_t off, u
 #define target_type_name(t) "riscv"
 #define target_poll(t) ERROR_OK
 static uint32_t selected_id = 0x4170052d;
-static uint8_t ram[1536], hram[2304];
-static unsigned int page_calls, fail_page, drop_after, corrupt_stage;
+static uint8_t ram[6144], hram[2304];
+static unsigned int requests, fail_request, drop_after, corrupt_request, lose_word, silent_after;
 static int bulk_result;
 static unsigned int scan_count, dmi_bytes, saved_size;
 static unsigned int worker_uploads, ram_restores, hram_restores;
@@ -46,6 +47,19 @@ static int run_worker(struct target *t, int n, struct reg_param *params, target_
 #define target_read_u8 read_chip_byte
 #define target_read_buffer read_ram
 #define target_write_buffer write_ram
+static int start_worker(struct target *t, struct reg_param *params, target_addr_t entry);
+static int wait_worker(struct target *t, struct reg_param *params, target_addr_t exit_point);
+#define target_start_algorithm(t, nm, mp, nr, rp, pc, end, arch) \
+	((void)(arch), assert((nr) == 5 && (end) == (pc) + 4), start_worker(t, rp, pc))
+#define target_wait_algorithm(t, nm, mp, nr, rp, end, ms, arch) \
+	((void)(arch), wait_worker(t, rp, end))
+#define riscv_info(t) (&link_info)
+static int link_write(struct target *t, uint32_t address, uint32_t value);
+static int link_read(struct target *t, uint32_t *value, uint32_t address);
+static struct {
+	int (*dmi_write)(struct target *t, uint32_t address, uint32_t value);
+	int (*dmi_read)(struct target *t, uint32_t *value, uint32_t address);
+} link_info = {link_write, link_read};
 #define target_run_algorithm(t, nm, mp, nr, rp, pc, end, ms, arch) \
 	((void)(arch), run_worker(t, nr, rp, pc, end))
 #define target_read_u32 read_register
@@ -164,7 +178,7 @@ static int read_ram(struct target *t, target_addr_t addr, uint32_t n, uint8_t *d
 	}
 	assert(t == &cpu && addr >= CH582_RAM && addr < CH582_RAM + sizeof(ram));
 	assert(n <= sizeof(ram) - (addr - CH582_RAM));
-	if (addr == CH582_RAM && n > 704)
+	if (addr == CH582_RAM && n > CH582_CODE)
 		saved_size = n;
 	memcpy(dest, ram + (addr - CH582_RAM), n);
 	return ERROR_OK;
@@ -186,18 +200,14 @@ static int write_ram(struct target *t, target_addr_t addr, uint32_t n, const uin
 			hram[0] ^= 1;
 		return ERROR_OK;
 	}
-	assert(addr == CH582_RAM || addr == CH582_RAM + CH582_BUFFER);
-	assert(n <= sizeof(ram) - (addr - CH582_RAM));
-	memcpy(ram + (addr - CH582_RAM), src, n);
-	if (addr == CH582_RAM) {
-		if (n > CH582_CODE)
-			ram_restores++;
-		else
-			worker_uploads++;
-	}
-	if (addr == CH582_RAM + CH582_BUFFER && corrupt_stage == page_calls + 1)
-		ram[CH582_BUFFER] ^= 1;
-	if ((n > 704 && damage_restore) || (n <= 704 && damage_loader))
+	assert(addr == CH582_RAM);
+	assert(n <= sizeof(ram));
+	memcpy(ram, src, n);
+	if (n > CH582_CODE)
+		ram_restores++;
+	else
+		worker_uploads++;
+	if ((n > CH582_CODE && damage_restore) || (n <= CH582_CODE && damage_loader))
 		ram[0] ^= 1;
 	return ERROR_OK;
 }
@@ -236,55 +246,147 @@ static int run_worker(struct target *t, int n, struct reg_param *params,
 		buf_set_u32(params[0].value, 0, 32, reject_worker);
 		return ERROR_OK;
 	}
-	assert(t == &cpu && t->state == TARGET_HALTED && n == 5);
-	assert(entry == CH582_RAM && exit_point == entry + 4 && serial_matches);
+	abort();
+}
+
+/* Model of the running worker in contrib/loaders/flash/ch582/code.c. */
+static struct {
+	unsigned int op, words;
+	uint32_t empty, answer, status, crc;
+	bool running;
+	uint32_t in[2 + 1024 + 2];
+} worker_model;
+
+static void worker_stop(uint32_t status)
+{
+	worker_model.running = false;
+	worker_model.status = status;
+	if (status)
+		worker_model.answer |= status;
+}
+
+static int start_worker(struct target *t, struct reg_param *params, target_addr_t entry)
+{
+	assert(t == &cpu && t->state == TARGET_HALTED && entry == CH582_RAM && serial_matches);
 	assert(buf_get_u32(params[3].value, 0, 32) == CH582_RAM + CH582_BUFFER);
 	assert(buf_get_u32(params[4].value, 0, 32) == CH582_RAM + CH582_BUFFER);
-	unsigned int op = buf_get_u32(params[0].value, 0, 32);
-	unsigned int offset = buf_get_u32(params[1].value, 0, 32);
-	unsigned int length = buf_get_u32(params[2].value, 0, 32);
-	buf_set_u32(params[0].value, 0, 32, reject_worker);
+	uint32_t a1 = buf_get_u32(params[1].value, 0, 32);
+	uint32_t length = buf_get_u32(params[2].value, 0, 32);
+	worker_model.op = buf_get_u32(params[0].value, 0, 32);
+	worker_model.words = 0;
+	worker_model.empty = a1;
+	worker_model.status = 0;
+	worker_model.answer = CH582_LINK_ANSWER;
+	worker_model.running = worker_model.op >= CH582_ERASE;
+	requests = 0;
 	if (reject_worker)
-		return ERROR_OK;
-	if (op < CH582_ERASE) {
-		buf_set_u32(params[1].value, 0, 32, 0x12345678);
-		return ERROR_OK;
+		worker_stop(1);
+	if (worker_model.op == CH582_CRC_DATA)
+		worker_model.crc = 0x12345678;
+	if (worker_model.op == CH582_CRC_CODE && a1 >= ch582_base && length <= sizeof(flash) &&
+			a1 - ch582_base <= sizeof(flash) - length)
+		worker_model.crc = ~crc32_le(CRC32_POLY_LE, ~0U, flash + (a1 - ch582_base), length);
+	t->state = TARGET_DEBUG_RUNNING;
+	return ERROR_OK;
+}
+
+static int wait_worker(struct target *t, struct reg_param *params, target_addr_t exit_point)
+{
+	assert(t->state == TARGET_DEBUG_RUNNING && exit_point == CH582_RAM + 4);
+	if (worker_model.running)
+		worker_stop(5); /* Its own timeout */
+	t->state = TARGET_HALTED;
+	buf_set_u32(params[0].value, 0, 32, worker_model.status);
+	buf_set_u32(params[1].value, 0, 32, worker_model.crc);
+	return ERROR_OK;
+}
+
+static uint32_t sector_is_blank(uint32_t offset)
+{
+	offset -= offset % 4096;
+	for (size_t i = 0; i < 4096; i += 4) {
+		if (le_to_h_u32(flash + offset + i) != 0xf3f9bda9)
+			return 3;
 	}
-	assert(offset >= ch582_base && offset < CH582_CODE_SIZE);
-	offset -= ch582_base;
-	assert(offset < sizeof(flash) && length <= sizeof(flash) - offset);
-	assert(length <= CH582_CODE_SIZE - offset);
-	if (op == CH582_BLANK) {
-		scan_count++;
-		assert(!(offset % 4096) && length == 4096);
-		for (size_t i = 0; i < length; i += 4) {
-			if (le_to_h_u32(flash + offset + i) != 0xf3f9bda9)
-				buf_set_u32(params[0].value, 0, 32, 3);
-		}
-		return ERROR_OK;
-	}
+	return 0;
+}
+
+static uint32_t worker_erase(void)
+{
+	uint32_t offset = worker_model.in[0] - ch582_base;
+	assert(worker_model.in[1] == ~worker_model.in[0]);
+	assert(!(offset % 4096) && offset < sizeof(flash));
 	writes++;
-	if (op == CH582_ERASE) {
-		if (erased_count < 2)
-			erased_at[erased_count++] = offset;
-		assert(!(offset % 4096) && length == 4096);
-		for (size_t i = 0; i < length; i += 4)
-			h_u32_to_le(flash + offset + i, 0xf3f9bda9);
-		if (corrupt_middle)
-			flash[2048] ^= 1;
-	} else {
-		assert(op == CH582_WRITE && !((offset | length) & 3));
-		assert(length > 0 && length <= 256 - offset % 256);
-		if (++page_calls == fail_page) {
-			buf_set_u32(params[0].value, 0, 32, 1);
-			return ERROR_OK;
-		}
-		memcpy(flash + (offset), ram + CH582_BUFFER, length);
-		if (page_calls == drop_after)
-			serial_matches = false;
+	if (erased_count < 2)
+		erased_at[erased_count++] = offset;
+	for (size_t i = 0; i < 4096; i += 4)
+		h_u32_to_le(flash + offset + i, 0xf3f9bda9);
+	flash[offset] ^= corrupt;
+	flash[offset + 2048] ^= corrupt_middle;
+	return sector_is_blank(offset);
+}
+
+static uint32_t worker_write(void)
+{
+	uint32_t offset = worker_model.in[0] - ch582_base, length = worker_model.in[1];
+	assert(length && !((offset | length) & 3) && length <= 4096 - offset % 4096);
+	assert(offset < sizeof(flash) && length <= sizeof(flash) - offset);
+	uint8_t bytes[8 + 4096];
+	for (unsigned int i = 0; i < 2 + length / 4; i++)
+		h_u32_to_le(bytes + 4 * i, worker_model.in[i]);
+	if (requests == corrupt_request)
+		bytes[8] ^= 1;
+	memcpy(ram + CH582_BUFFER, bytes + 8, length);
+	const uint32_t *crc = &worker_model.in[2 + length / 4];
+	assert(crc[0] < 0x10000 && crc[1] < 0x10000);
+	if (~crc32_le(CRC32_POLY_LE, ~0U, bytes, 8 + length) != (crc[0] | crc[1] << 16))
+		return 6;
+	if (sector_is_blank(offset))
+		return 3;
+	writes++;
+	memcpy(flash + offset, bytes + 8, length);
+	flash[offset] ^= corrupt;
+	return corrupt ? 7 : 0;
+}
+
+static int link_write(struct target *t, uint32_t address, uint32_t value)
+{
+	if (t->state == TARGET_HALTED) {
+		assert(address == DM_DATA1 && !value);
+		worker_model.answer = 0;
+		return ERROR_OK;
 	}
-	if (corrupt)
-		flash[offset] ^= 1;
+	assert(address == DM_DATA0 && worker_model.running && value != worker_model.empty);
+	static unsigned int sent;
+	if (lose_word && ++sent == lose_word)
+		return ERROR_OK;
+	if (!lose_word)
+		sent = 0;
+	if (!worker_model.words && value == CH582_LINK_END) {
+		worker_stop(0);
+		return ERROR_OK;
+	}
+	assert(worker_model.words < ARRAY_SIZE(worker_model.in));
+	worker_model.in[worker_model.words++] = value;
+	bool erase = worker_model.op == CH582_ERASE;
+	if (worker_model.words < 2 || (!erase && worker_model.words < 4 + worker_model.in[1] / 4))
+		return ERROR_OK;
+	worker_model.words = 0;
+	requests++;
+	uint32_t status = requests == fail_request ? 1 : erase ? worker_erase() : worker_write();
+	if (requests == drop_after)
+		serial_matches = false;
+	if (requests != silent_after)
+		worker_model.answer += 0x100;
+	if (status)
+		worker_stop(status);
+	return ERROR_OK;
+}
+
+static int link_read(struct target *t, uint32_t *value, uint32_t address)
+{
+	assert(t->state == TARGET_DEBUG_RUNNING && address == DM_DATA1);
+	*value = worker_model.answer;
 	return ERROR_OK;
 }
 
@@ -320,10 +422,10 @@ static void check_ch582(void)
 	reject_worker = false;
 	assert(!writes && !memcmp(original, ram, sizeof(ram)));
 	uint32_t crc = 0;
-	assert(ch582_checksum(&b, CH582_CRC_DATA, &crc) == ERROR_OK);
+	assert(ch582_checksum(&b, CH582_CRC_DATA, 0, 0, &crc) == ERROR_OK);
 	assert(crc == 0x12345678 && !writes);
 	damage_restore = true;
-	assert(ch582_checksum(&b, CH582_CRC_CODE, &crc) == ERROR_FLASH_OPERATION_FAILED);
+	assert(ch582_checksum(&b, CH582_CRC_DATA, 0, 0, &crc) == ERROR_FLASH_OPERATION_FAILED);
 	damage_restore = false;
 	memcpy(ram, original, sizeof(ram));
 	corrupt = true;
@@ -333,63 +435,60 @@ static void check_ch582(void)
 	corrupt_middle = true;
 	assert(wch_erase(&b, 111, 111) == ERROR_FLASH_SECTOR_NOT_ERASED && !priv.erased);
 	corrupt_middle = false;
-	dmi_bytes = scan_count = 0;
+	/* A silent worker is not a finished one. */
+	silent_after = 1;
+	assert(wch_erase(&b, 111, 111) == ERROR_TARGET_TIMEOUT && !priv.erased);
+	silent_after = 0;
+	dmi_bytes = 0;
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	assert(scan_count == 1 && dmi_bytes == 128 && saved_size == 960);
+	assert(dmi_bytes == 128 && saved_size == CH582_BUFFER);
 	assert(wch_write(&b, data, CH582_LAST + 2, 4) == ERROR_FLASH_DST_BREAKS_ALIGNMENT);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	page_calls = 0;
-	assert(wch_write(&b, data, CH582_LAST + 252, 8) == ERROR_OK && page_calls == 2);
-	assert(!memcmp(flash + 252, data, 8) && saved_size == 968);
+	assert(wch_write(&b, data, CH582_LAST + 252, 8) == ERROR_OK && requests == 1);
+	assert(!memcmp(flash + 252, data, 8) && saved_size == CH582_BUFFER + CH582_SECTOR);
 	assert(!memcmp(original, ram, sizeof(ram)));
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	flash[4095] ^= 1;
-	page_calls = 0;
-	assert(wch_write(&b, data, CH582_LAST, 4) == ERROR_FLASH_SECTOR_NOT_ERASED && !page_calls);
+	writes = 0;
+	assert(wch_write(&b, data, CH582_LAST, 4) == ERROR_FLASH_SECTOR_NOT_ERASED && !writes);
 	assert(!memcmp(original, ram, sizeof(ram)));
+
+	/* Corrupt or lost words must not program anything. */
 	uint8_t whole[4096];
 	for (unsigned int i = 0; i < sizeof(whole); i++)
 		whole[i] = i * 3 + i / 256;
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	fail_page = 3;
+	writes = 0;
+	corrupt_request = 1;
 	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
-	assert(page_calls == 3 && !memcmp(flash, whole, 512) && le_to_h_u32(flash + 512) == 0xf3f9bda9);
-	assert(!memcmp(original, ram, sizeof(ram)));
+	corrupt_request = 0;
+	assert(!writes && !sector_is_blank(0) && !memcmp(original, ram, sizeof(ram)));
 	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_SECTOR_NOT_ERASED);
-	fail_page = 0;
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	page_calls = 0;
-	corrupt_stage = 2;
-	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
-	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
-	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
-	corrupt_stage = 0;
+	writes = 0;
+	lose_word = 500;
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_TARGET_TIMEOUT);
+	lose_word = 0;
+	assert(!writes && !sector_is_blank(0) && !memcmp(original, ram, sizeof(ram)));
+	assert(cpu.state == TARGET_HALTED);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	page_calls = 0;
-	drop_after = 1;
-	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_PROTECTED);
-	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
-	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
-	drop_after = 0;
-	serial_matches = true;
-	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	page_calls = 0;
 	corrupt = true;
 	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_FLASH_OPERATION_FAILED);
-	assert(page_calls == 1 && !memcmp(original, ram, sizeof(ram)));
 	corrupt = false;
+	assert(!memcmp(original, ram, sizeof(ram)));
+
+	/* The empty marker never appears in the data. */
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	page_calls = 0;
-	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_OK && page_calls == 16);
+	h_u32_to_le(whole + 4000, 0x10000001);
+	h_u32_to_le(whole, 0x10000002);
+	assert(ch582_empty_marker(whole, sizeof(whole)) == 0x10000003);
+	assert(wch_write(&b, whole, CH582_LAST, sizeof(whole)) == ERROR_OK && requests == 1);
+	assert(worker_model.empty == 0x10000003);
 	assert(!memcmp(flash, whole, sizeof(whole)) && !memcmp(original, ram, sizeof(ram)));
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	assert(wch_write(&b, whole, CH582_LAST, 4100) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	assert(wch_write(&b, data, CH582_CODE_SIZE - 4, 8) == ERROR_FLASH_DST_OUT_OF_BANK);
-	assert(wch_erase(&b, 111, 111) == ERROR_OK);
-	corrupt = true;
-	assert(wch_write(&b, data, CH582_LAST, 4) == ERROR_FLASH_OPERATION_FAILED);
-	corrupt = false;
 	assert(wch_erase(&b, 111, 111) == ERROR_OK);
 	assert(wch_write(&b, data, CH582_CODE_SIZE - 256, sizeof(data)) == ERROR_OK);
 	assert(!memcmp(flash + 4096 - 256, data, 256));
@@ -404,6 +503,14 @@ static void check_ch582(void)
 	erased_count = 0;
 	assert(wch_erase(&b, 0, 112) != ERROR_OK && !erased_count);
 	assert(wch_erase(&b, 1, 0) != ERROR_OK && !erased_count);
+	fail_request = 1;
+	assert(wch_erase(&b, 0, 1) == ERROR_FLASH_OPERATION_FAILED && !erased_count && !priv.erased);
+	fail_request = 0;
+	drop_after = 1;
+	assert(wch_erase(&b, 0, 1) == ERROR_FLASH_PROTECTED && erased_count == 1 && !priv.erased);
+	drop_after = 0;
+	serial_matches = true;
+	erased_count = 0;
 	assert(wch_erase(&b, 0, 1) == ERROR_OK && erased_count == 2);
 	assert(erased_at[0] == 4096 && erased_at[1] == 0);
 	assert(wch_write(&b, data, 8192, 4) == ERROR_FLASH_DST_OUT_OF_BANK);
@@ -411,11 +518,10 @@ static void check_ch582(void)
 	assert(wch_erase(&b, 0, 1) == ERROR_OK);
 	assert(wch_write(&b, data, 0, UINT32_MAX - 3) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 0, 1) == ERROR_OK);
-	page_calls = 0;
-	fail_page = 1;
+	fail_request = 1;
 	assert(wch_write(&b, data, 4092, 8) == ERROR_FLASH_OPERATION_FAILED);
-	assert(page_calls == 1 && le_to_h_u32(flash + 4092) == 0xf3f9bda9);
-	fail_page = 0;
+	assert(requests == 1 && le_to_h_u32(flash + 4092) == 0xf3f9bda9);
+	fail_request = 0;
 	assert(wch_write(&b, data, 4092, 8) == ERROR_FLASH_SECTOR_NOT_ERASED);
 	assert(wch_erase(&b, 0, 1) == ERROR_OK);
 	assert(wch_write(&b, data, 4092, 8) == ERROR_OK && !memcmp(flash + 4092, data, 8));
@@ -426,18 +532,28 @@ static void check_ch582(void)
 	worker_uploads = ram_restores = 0;
 	assert(wch_write(&b, two, 0, sizeof(two)) == ERROR_OK && !memcmp(two, flash, sizeof(two)));
 	assert(worker_uploads == 1 && ram_restores == 1);
+	/* Verification checks every byte on the target and both ends here. */
+	dmi_bytes = 0;
+	assert(wch_verify(&b, two, 0, sizeof(two)) == ERROR_OK && dmi_bytes == 128);
+	flash[4000] ^= 1;
+	assert(wch_verify(&b, two, 0, sizeof(two)) == ERROR_FLASH_OPERATION_FAILED);
+	flash[4000] ^= 1;
+	assert(wch_verify(&b, two, 4, 256) == ERROR_FLASH_OPERATION_FAILED);
+	assert(wch_verify(&b, two + 4, 4, 256) == ERROR_OK);
+	assert(wch_verify(&b, two, CH582_CODE_SIZE - 512, 1024) == ERROR_FLASH_DST_OUT_OF_BANK);
 	assert(wch_erase(&b, 0, 1) == ERROR_OK);
-	assert(worker_uploads == 2 && ram_restores == 2);
-	/* Stage only four bytes first, then fail inside the second sector.
-	 * The saved window must still cover a full page. */
-	page_calls = 0;
-	fail_page = 3;
+	/* The higher sector is complete before the boot sector starts. */
+	fail_request = 2;
 	assert(wch_write(&b, two, 0, 4100) == ERROR_FLASH_OPERATION_FAILED);
-	assert(worker_uploads == 3 && ram_restores == 3 && saved_size == CH582_BUFFER + CH582_PAGE);
-	assert(!memcmp(two + 4096, flash + 4096, 4) && !memcmp(two, flash, 256));
-	assert(le_to_h_u32(flash + 256) == 0xf3f9bda9);
+	assert(!memcmp(two + 4096, flash + 4096, 4) && !sector_is_blank(0));
 	assert(!memcmp(original, ram, sizeof(ram)) && !priv.erased);
-	fail_page = 0;
+	fail_request = 0;
+	assert(wch_erase(&b, 0, 1) == ERROR_OK);
+	drop_after = 1;
+	assert(wch_write(&b, two, 0, sizeof(two)) == ERROR_FLASH_PROTECTED);
+	assert(requests == 1 && !sector_is_blank(0) && !memcmp(original, ram, sizeof(ram)));
+	drop_after = 0;
+	serial_matches = true;
 	damage_restore = true;
 	assert(wch_erase(&b, 0, 1) == ERROR_FLASH_OPERATION_FAILED && !priv.erased);
 	assert(wch_write(&b, two, 0, 4100) == ERROR_FLASH_SECTOR_NOT_ERASED);

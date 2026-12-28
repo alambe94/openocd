@@ -17,7 +17,7 @@ def main():
     lines = ["/* Generated from code.c with code.ld */"]
     for name, op in (("crc", 0), ("erase", 2), ("write", 3)):
         data = build(args.prefix, folder, op)
-        if len(data) > 704 or data[4:8] != bytes.fromhex("73001000"):
+        if len(data) > 1280 or data[4:8] != bytes.fromhex("73001000"):
             raise SystemExit("Worker size or EBREAK offset mismatch")
         lines.append(f"static const uint8_t ch582_{name}_code[] = {{")
         for i in range(0, len(data), 12):
